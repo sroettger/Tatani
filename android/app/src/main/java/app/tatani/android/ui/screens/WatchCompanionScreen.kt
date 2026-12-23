@@ -51,11 +51,14 @@ import androidx.compose.material.icons.outlined.Cast
 import androidx.compose.material.icons.outlined.CastConnected
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.SkipPrevious
+import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.AlertDialog
@@ -103,6 +106,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.tatani.android.data.local.WordCardEntity
 import app.tatani.android.domain.SrsEngine
+import app.tatani.android.tvsync.TvOverlayTrackMode
+import app.tatani.android.tvsync.TvSyncPhase
+import app.tatani.android.tvsync.TvSyncUiState
 import app.tatani.android.ui.ExplainPanelState
 import app.tatani.android.ui.WatchCompanionViewModel
 import app.tatani.android.ui.theme.AmberAccent
@@ -116,6 +122,7 @@ import app.tatani.android.watch.CueWordToken
 import app.tatani.android.watch.LineDisplayMode
 import app.tatani.android.watch.LookaheadAlert
 import app.tatani.android.watch.LookaheadPhase
+import app.tatani.android.watch.RawTimedCue
 import app.tatani.android.watch.ScoredCue
 import app.tatani.android.watch.VoiceInputPhase
 import app.tatani.android.watch.WatchComprehensionEngine
@@ -165,8 +172,15 @@ fun WatchCompanionScreen(
 
     val episodeMeta by watchViewModel.episodeMeta.collectAsState()
     val scoredCues by watchViewModel.scoredTimeline.collectAsState()
+    val alignedSecondaryCues by watchViewModel.alignedSecondaryTvCues.collectAsState()
     val justLearnedWords by watchViewModel.justLearnedWords.collectAsState()
     val castState by watchViewModel.castState.collectAsState()
+    val tvSyncState by watchViewModel.tvSyncState.collectAsState()
+    val tvTrackLoading by watchViewModel.tvTrackLoading.collectAsState()
+    val tvTrackNotice by watchViewModel.tvTrackNotice.collectAsState()
+    val tvTranslationLang by watchViewModel.sessionStore.tvTranslationLang.collectAsState()
+    val tvGeminiKey by watchViewModel.sessionStore.tvGeminiApiKey.collectAsState()
+    val tvSubtitleHoldMs by watchViewModel.sessionStore.tvSubtitleHoldMs.collectAsState()
     val clockSnapshot by watchViewModel.clockSnapshot.collectAsState()
     val forceManualClock by watchViewModel.forceManualClock.collectAsState()
     val maturityDays by watchViewModel.maturityThresholdDays.collectAsState()
@@ -175,6 +189,8 @@ fun WatchCompanionScreen(
     val forcedRevealIdx by watchViewModel.forcedRevealCueIndex.collectAsState()
     val peekCueIdx by watchViewModel.peekCueIndex.collectAsState()
     val selectedWordCard by watchViewModel.selectedWordCard.collectAsState()
+    val selectedWordCue by watchViewModel.selectedWordCue.collectAsState()
+    val lastSavedClipPath by watchViewModel.lastSavedClipPath.collectAsState()
     val undoMutation by watchViewModel.undoMutation.collectAsState()
     val dismissedLookaheadKeys by watchViewModel.dismissedLookaheadKeys.collectAsState()
     val missedFeedback by watchViewModel.missedFeedback.collectAsState()
@@ -182,6 +198,9 @@ fun WatchCompanionScreen(
     val voicePhase by watchViewModel.voicePhase.collectAsState()
     val voicePartial by watchViewModel.voicePartialText.collectAsState()
     val voiceError by watchViewModel.voiceError.collectAsState()
+
+    val isTvActiveForThisEpisode = tvSyncState.active && tvSyncState.episodeId == episodeId
+    val isTvVoiceDriving = isTvActiveForThisEpisode && !tvSyncState.usingCastClock && !forceManualClock
 
     var castDialogOpen by remember { mutableStateOf(false) }
     var transcriptDialogOpen by remember { mutableStateOf(false) }
@@ -244,6 +263,27 @@ fun WatchCompanionScreen(
         }
     }
 
+    val secondarySubtitleFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val content = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)
+                        ?.bufferedReader(Charsets.UTF_8)
+                        ?.use { it.readText() }
+                        ?.trimStart('\uFEFF')
+                        ?.trim()
+                        .orEmpty()
+                }.getOrDefault("")
+            }
+            if (content.isNotBlank()) {
+                watchViewModel.importSecondaryTvSubtitleFile(content)
+            }
+        }
+    }
+
     var pendingVoiceEffectiveMs by remember { mutableLongStateOf(0L) }
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -267,8 +307,12 @@ fun WatchCompanionScreen(
         }
     }
 
-    val activeCueIndex = remember(scoredCues, effectiveCueMs) {
-        WatchComprehensionEngine.findActiveCueIndex(scoredCues, effectiveCueMs)
+    val activeCueIndex = remember(scoredCues, effectiveCueMs, tvSubtitleHoldMs) {
+        WatchComprehensionEngine.findActiveDisplayCueIndex(
+            cues = scoredCues,
+            timeMs = effectiveCueMs,
+            extraHoldMs = tvSubtitleHoldMs,
+        )
     }
     val recentOrActiveIndex = remember(scoredCues, effectiveCueMs) {
         WatchComprehensionEngine.findMostRecentOrActiveCueIndex(scoredCues, effectiveCueMs)
@@ -279,6 +323,12 @@ fun WatchCompanionScreen(
         peekCueIdx != null -> scoredCues.getOrNull(peekCueIdx!!)
         activeCueIndex >= 0 -> scoredCues.getOrNull(activeCueIndex)
         else -> null
+    }
+
+    val alignedTranslationForDisplayedCue = remember(displayedCue, alignedSecondaryCues) {
+        if (displayedCue == null) null
+        else displayedCue.translationEn.takeIf { it.isNotBlank() }
+            ?: findMatchingAlignedTranslation(displayedCue, alignedSecondaryCues)
     }
 
     val isForceRevealed = displayedCue != null && forcedRevealIdx == displayedCue.cueIndex
@@ -362,6 +412,33 @@ fun WatchCompanionScreen(
                     watchViewModel.startCastDiscovery()
                     castDialogOpen = true
                 },
+            )
+
+            // 1b. Unified TV Screen Subtitles Bar (Chromecast 0ms sync + On-Device TV Voice Sync fallback)
+            TvScreenSubtitlesBar(
+                isTvActive = isTvActiveForThisEpisode,
+                tvState = tvSyncState,
+                translationLang = tvTranslationLang,
+                hasSecondaryCues = alignedSecondaryCues.isNotEmpty(),
+                trackLoading = tvTrackLoading,
+                trackNotice = tvTrackNotice,
+                hasGeminiKey = tvGeminiKey.isNotBlank(),
+                onSelectMode = { mode ->
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    watchViewModel.selectTvScreenMode(mode)
+                },
+                onResyncVoice = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    watchViewModel.resyncTvVoice()
+                },
+                onTriggerAiMatch = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    watchViewModel.triggerTvAiLockNow()
+                },
+                onImportTranslationSrt = {
+                    secondarySubtitleFileLauncher.launch("*/*")
+                },
+                modifier = Modifier.padding(top = 6.dp),
             )
 
             // 2. "Just Learned" Lookahead Heads-Up Banner (5-7s pre-speech + speaking grade)
@@ -482,6 +559,7 @@ fun WatchCompanionScreen(
                             else -> {
                                 RevealedSubtitleStage(
                                     cue = displayedCue,
+                                    alignedTranslation = alignedTranslationForDisplayedCue,
                                     displayMode = displayMode,
                                     isForceRevealed = isForceRevealed,
                                     isPeeked = isPeeked,
@@ -489,7 +567,11 @@ fun WatchCompanionScreen(
                                     isLandscapeTablet = isLandscapeTablet,
                                     onWordTapped = { token ->
                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        watchViewModel.openWordPopover(token, pausePlayback = false)
+                                        watchViewModel.openWordPopover(
+                                            token = token,
+                                            cue = displayedCue,
+                                            pausePlayback = false,
+                                        )
                                     },
                                 )
                             }
@@ -531,8 +613,12 @@ fun WatchCompanionScreen(
                         }
                     }
 
-                    // Manual Clock Scrubber Bar when running in Local Manual Fallback
-                    if (clockSnapshot.mode == ClockSourceMode.LOCAL_MANUAL && scoredCues.isNotEmpty()) {
+                    // Manual Clock Scrubber Bar ONLY when running in pure Local Manual Fallback
+                    // (Hidden when either Chromecast Live or On-Device TV Voice Sync is driving!)
+                    if (clockSnapshot.mode == ClockSourceMode.LOCAL_MANUAL &&
+                        !isTvVoiceDriving &&
+                        scoredCues.isNotEmpty()
+                    ) {
                         ManualClockScrubberBar(
                             effectiveCueMs = effectiveCueMs,
                             episodeEndMs = episodeEndMs,
@@ -557,7 +643,7 @@ fun WatchCompanionScreen(
                             voiceError = voiceError,
                             onResumeTv = { watchViewModel.closeExplainPanel(resumePlayback = true) },
                             onCloseOnly = { watchViewModel.closeExplainPanel(resumePlayback = false) },
-                            onTapWord = { watchViewModel.openWordCardDirect(it) },
+                            onTapWord = { watchViewModel.openWordCardDirect(it, cue = explainState.targetCue) },
                             onPushToTalk = { launchPushToTalk() },
                             onSubmitTypedQuestion = { q ->
                                 watchViewModel.triggerExplain(effectiveCueMs, customQuestion = q)
@@ -579,7 +665,7 @@ fun WatchCompanionScreen(
                         voiceError = voiceError,
                         onResumeTv = { watchViewModel.closeExplainPanel(resumePlayback = true) },
                         onCloseOnly = { watchViewModel.closeExplainPanel(resumePlayback = false) },
-                        onTapWord = { watchViewModel.openWordCardDirect(it) },
+                        onTapWord = { watchViewModel.openWordCardDirect(it, cue = explainState.targetCue) },
                         onPushToTalk = { launchPushToTalk() },
                         onSubmitTypedQuestion = { q ->
                             watchViewModel.triggerExplain(effectiveCueMs, customQuestion = q)
@@ -621,17 +707,40 @@ fun WatchCompanionScreen(
         }
     }
 
-    // Word Inspection & 1-Tap "Forgot / Re-queue in Tatani" Modal Card
+    // Word Inspection & 1-Tap "Forgot / Re-queue in Tatani" (+ Live TV Audio Clip Mining!) Modal Card
     val inspectedCard = selectedWordCard
     if (inspectedCard != null) {
+        val activeCueContext = selectedWordCue
+        val canAttachTvAudio = watchViewModel.canAttachLiveTvAudio(activeCueContext)
         WordQuickActionDialog(
             card = inspectedCard,
+            cue = activeCueContext,
+            canAttachLiveTvAudio = canAttachTvAudio,
+            savedClipPath = lastSavedClipPath,
             maturityDays = maturityDays,
             userLevel = watchViewModel.sessionStore.session.value?.userLevel,
-            onSpeak = { watchViewModel.tts.speak(inspectedCard.reading?.ifBlank { inspectedCard.word } ?: inspectedCard.word) },
+            onSpeak = {
+                watchViewModel.tts.speak(inspectedCard.reading?.ifBlank { inspectedCard.word } ?: inspectedCard.word)
+            },
+            onPlaySavedClip = { path ->
+                watchViewModel.clipAudioPlayer.playFile(path)
+            },
+            onMineWithTvAudio = {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                watchViewModel.markForgotInTatani(
+                    card = inspectedCard,
+                    cue = activeCueContext,
+                    includeTvAudio = true,
+                )
+                watchViewModel.dismissWordPopover()
+            },
             onForgotRequeue = {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                watchViewModel.markForgotInTatani(inspectedCard)
+                watchViewModel.markForgotInTatani(
+                    card = inspectedCard,
+                    cue = activeCueContext,
+                    includeTvAudio = false,
+                )
                 watchViewModel.dismissWordPopover()
             },
             onMarkKnown = {
@@ -660,6 +769,7 @@ fun WatchCompanionScreen(
             cues = scoredCues,
             activeOrRecentIdx = recentOrActiveIndex,
             isCastLive = clockSnapshot.mode == ClockSourceMode.CAST_LIVE && !forceManualClock && castState.isConnected,
+            isTvVoiceLive = isTvVoiceDriving,
             onSyncToCue = { cue ->
                 watchViewModel.syncToCueLine(cue)
                 transcriptDialogOpen = false
@@ -682,6 +792,265 @@ fun WatchCompanionScreen(
             },
             onDismiss = { maturityDialogOpen = false },
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TvScreenSubtitlesBar(
+    isTvActive: Boolean,
+    tvState: TvSyncUiState,
+    translationLang: String,
+    hasSecondaryCues: Boolean,
+    trackLoading: Boolean,
+    trackNotice: String?,
+    hasGeminiKey: Boolean,
+    onSelectMode: (TvOverlayTrackMode) -> Unit,
+    onResyncVoice: () -> Unit,
+    onTriggerAiMatch: () -> Unit,
+    onImportTranslationSrt: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val selectedMode = if (isTvActive) tvState.overlayTrackMode else TvOverlayTrackMode.OFF
+    val translationLabel = when (translationLang.trim().lowercase()) {
+        "en" -> "English"
+        "de" -> "German"
+        "es" -> "Spanish"
+        "fr" -> "French"
+        else -> translationLang.uppercase()
+    }
+    val modeOptions = remember(translationLabel) {
+        listOf(
+            TvOverlayTrackMode.OFF to "Off",
+            TvOverlayTrackMode.PRIMARY to "Japanese",
+            TvOverlayTrackMode.PRIMARY_AUTO_HIDE to "Smart",
+            TvOverlayTrackMode.TRANSLATION to translationLabel,
+            TvOverlayTrackMode.DUAL to "Both",
+        )
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = WatchPanelBg,
+            border = BorderStroke(
+                1.dp,
+                if (isTvActive) JadeSuccess.copy(alpha = 0.42f) else WatchSubtleBorder,
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(end = 2.dp, top = 4.dp, bottom = 4.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.Tv,
+                            contentDescription = null,
+                            tint = if (isTvActive) JadeSuccess else WashiMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = "TV:",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isTvActive) WashiForeground else WashiMuted,
+                        )
+                    }
+
+                    for ((mode, label) in modeOptions) {
+                        val isSelected = selectedMode == mode
+                        Surface(
+                            onClick = { onSelectMode(mode) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = when {
+                                isSelected && mode == TvOverlayTrackMode.OFF -> WatchPanelElevated
+                                isSelected -> VermilionPrimary.copy(alpha = 0.24f)
+                                else -> Color.Transparent
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                when {
+                                    isSelected && mode == TvOverlayTrackMode.OFF -> WatchSubtleBorder
+                                    isSelected -> VermilionPrimary.copy(alpha = 0.80f)
+                                    else -> WatchSubtleBorder.copy(alpha = 0.7f)
+                                },
+                            ),
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) WashiForeground else WashiMuted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+
+                if (isTvActive) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(start = 8.dp),
+                    ) {
+                        if (trackLoading) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = AmberAccent,
+                                modifier = Modifier.size(13.dp),
+                            )
+                        }
+
+                        if (tvState.usingCastClock) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .background(JadeSuccess, CircleShape)
+                                )
+                                Text(
+                                    text = "Cast + TV",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = JadeSuccess,
+                                )
+                            }
+                        } else {
+                            val statusColor = when (tvState.phase) {
+                                TvSyncPhase.LOCKED -> JadeSuccess
+                                TvSyncPhase.PAUSED -> WashiMuted
+                                TvSyncPhase.SEARCHING -> AmberAccent
+                                TvSyncPhase.ERROR -> CrimsonAgain
+                                TvSyncPhase.IDLE -> WatchDimText
+                            }
+                            val statusText = when (tvState.phase) {
+                                TvSyncPhase.LOCKED -> "Voice Synced"
+                                TvSyncPhase.PAUSED -> "TV Paused"
+                                TvSyncPhase.SEARCHING ->
+                                    if (tvState.aiLockBusy) "AI Matching…" else "Listening…"
+                                TvSyncPhase.ERROR -> "Check TV Setup"
+                                TvSyncPhase.IDLE -> "Idle"
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .background(statusColor, CircleShape)
+                                )
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = statusColor,
+                                )
+                            }
+
+                            if (hasGeminiKey && tvState.phase == TvSyncPhase.SEARCHING && !tvState.aiLockBusy) {
+                                Surface(
+                                    onClick = onTriggerAiMatch,
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = AmberAccent.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.55f)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = AmberAccent,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                        Text(
+                                            text = "Match",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = AmberAccent,
+                                        )
+                                    }
+                                }
+                            }
+
+                            Surface(
+                                onClick = onResyncVoice,
+                                shape = RoundedCornerShape(8.dp),
+                                color = WatchPanelElevated,
+                                border = BorderStroke(1.dp, WatchSubtleBorder),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Refresh,
+                                        contentDescription = "Re-sync TV voice",
+                                        tint = WashiMuted,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        text = "Re-sync",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = WashiForeground,
+                                    )
+                                }
+                            }
+                        }
+
+                        val needsSecondary = selectedMode == TvOverlayTrackMode.TRANSLATION ||
+                            selectedMode == TvOverlayTrackMode.DUAL
+                        if (needsSecondary && !hasSecondaryCues && !trackLoading) {
+                            Surface(
+                                onClick = onImportTranslationSrt,
+                                shape = RoundedCornerShape(8.dp),
+                                color = WatchPanelElevated,
+                                border = BorderStroke(1.dp, AmberAccent.copy(alpha = 0.5f)),
+                            ) {
+                                Text(
+                                    text = "Load .srt",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmberAccent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!trackNotice.isNullOrBlank()) {
+            Text(
+                text = trackNotice,
+                style = MaterialTheme.typography.labelSmall,
+                color = AmberAccent,
+                modifier = Modifier.padding(horizontal = 6.dp),
+            )
+        }
     }
 }
 
@@ -1004,6 +1373,7 @@ private fun AutoHiddenAmbientStage(
 @Composable
 private fun RevealedSubtitleStage(
     cue: ScoredCue,
+    alignedTranslation: String?,
     displayMode: LineDisplayMode,
     isForceRevealed: Boolean,
     isPeeked: Boolean,
@@ -1134,6 +1504,16 @@ private fun RevealedSubtitleStage(
                     }
                 }
             }
+        }
+
+        if ((isForceRevealed || isPeeked) && !alignedTranslation.isNullOrBlank()) {
+            Text(
+                text = alignedTranslation.replace('\n', ' '),
+                style = MaterialTheme.typography.bodyLarge,
+                color = WashiMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
         }
 
         // On Rewind / Peek, surface oversized SRS-colored tappable word chips (including Mature words!)
@@ -1720,9 +2100,14 @@ private fun EmptyOrLoadingTimelineCard(
 @Composable
 private fun WordQuickActionDialog(
     card: WordCardEntity,
+    cue: ScoredCue?,
+    canAttachLiveTvAudio: Boolean,
+    savedClipPath: String?,
     maturityDays: Int,
     userLevel: String?,
     onSpeak: () -> Unit,
+    onPlaySavedClip: (String) -> Unit,
+    onMineWithTvAudio: () -> Unit,
     onForgotRequeue: () -> Unit,
     onMarkKnown: () -> Unit,
     onDismiss: () -> Unit,
@@ -1767,13 +2152,16 @@ private fun WordQuickActionDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = card.meaning,
                     style = MaterialTheme.typography.titleMedium,
                     color = WashiForeground,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     if (!card.level.isNullOrBlank()) {
                         Surface(shape = RoundedCornerShape(6.dp), color = WatchPanelElevated) {
                             Text(
@@ -1790,14 +2178,74 @@ private fun WordQuickActionDialog(
                         color = WashiMuted,
                     )
                 }
+
+                if (cue != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = WatchPanelElevated,
+                        border = BorderStroke(1.dp, WatchSubtleBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = cue.text.replace('\n', ' '),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = WashiMuted,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+
+                if (!savedClipPath.isNullOrBlank()) {
+                    OutlinedButton(
+                        onClick = { onPlaySavedClip(savedClipPath) },
+                        border = BorderStroke(1.dp, JadeSuccess.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            Icons.Outlined.PlayArrow,
+                            contentDescription = null,
+                            tint = JadeSuccess,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Play Saved TV Audio Clip", color = JadeSuccess)
+                    }
+                }
+
+                if (canAttachLiveTvAudio) {
+                    Button(
+                        onClick = onMineWithTvAudio,
+                        colors = ButtonDefaults.buttonColors(containerColor = VermilionPrimary),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            Icons.Outlined.GraphicEq,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save Word + Live TV Audio Clip", fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         },
         confirmButton = {
-            Button(
-                onClick = onForgotRequeue,
-                colors = ButtonDefaults.buttonColors(containerColor = VermilionPrimary),
-            ) {
-                Text("Forgot · Re-queue in Tatani", fontWeight = FontWeight.SemiBold)
+            if (canAttachLiveTvAudio) {
+                OutlinedButton(
+                    onClick = onForgotRequeue,
+                    border = BorderStroke(1.dp, WatchSubtleBorder),
+                ) {
+                    Text("Re-queue (No Audio)", color = WashiForeground)
+                }
+            } else {
+                Button(
+                    onClick = onForgotRequeue,
+                    colors = ButtonDefaults.buttonColors(containerColor = VermilionPrimary),
+                ) {
+                    Text("Forgot · Re-queue in Tatani", fontWeight = FontWeight.SemiBold)
+                }
             }
         },
         dismissButton = {
@@ -2023,6 +2471,7 @@ private fun TranscriptSyncDialog(
     cues: List<ScoredCue>,
     activeOrRecentIdx: Int,
     isCastLive: Boolean,
+    isTvVoiceLive: Boolean = false,
     onSyncToCue: (ScoredCue) -> Unit,
     onImportFile: () -> Unit,
     onDismiss: () -> Unit,
@@ -2052,10 +2501,13 @@ private fun TranscriptSyncDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = if (isCastLive) {
-                        "Tap the line currently being spoken on your TV to lock Chromecast sync offset immediately."
-                    } else {
-                        "Tap the line currently being spoken on your TV to jump the Manual Clock directly to it."
+                    text = when {
+                        isCastLive ->
+                            "Tap the line currently being spoken on your TV to lock Chromecast sync offset immediately."
+                        isTvVoiceLive ->
+                            "Tap the line currently being spoken on your TV to lock TV Voice Sync directly to it."
+                        else ->
+                            "Tap the line currently being spoken on your TV to jump the Manual Clock directly to it."
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = WashiMuted,
@@ -2158,6 +2610,42 @@ private fun MaturityThresholdDialog(
             }
         },
     )
+}
+
+private fun findMatchingAlignedTranslation(
+    cue: ScoredCue,
+    alignedSecondaryCues: List<RawTimedCue>,
+): String? {
+    if (alignedSecondaryCues.isEmpty()) return null
+    val windowStart = cue.startMs - 800L
+    val windowEnd = cue.endMs + 800L
+    var low = 0
+    var high = alignedSecondaryCues.lastIndex
+    var firstIdx = alignedSecondaryCues.size
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        if (alignedSecondaryCues[mid].endMs >= windowStart) {
+            firstIdx = mid
+            high = mid - 1
+        } else {
+            low = mid + 1
+        }
+    }
+
+    var bestCue: RawTimedCue? = null
+    var bestOverlap = Long.MIN_VALUE
+    var idx = firstIdx
+    while (idx < alignedSecondaryCues.size) {
+        val sec = alignedSecondaryCues[idx]
+        if (sec.startMs > windowEnd) break
+        val overlap = minOf(cue.endMs, sec.endMs) - maxOf(cue.startMs, sec.startMs)
+        if (overlap > bestOverlap && overlap >= -450L) {
+            bestOverlap = overlap
+            bestCue = sec
+        }
+        idx++
+    }
+    return bestCue?.text
 }
 
 private fun formatTimestamp(ms: Long): String {

@@ -288,6 +288,31 @@ object WatchComprehensionEngine {
     }
 
     /**
+     * Stage-display cue finder with comfortable reading hold (`>= 2.4s + 55ms/char` minimum duration
+     * and `+[extraHoldMs]` post-speech linger, clamped to `nextCue.startMs - 1L`) so short spoken words
+     * stay readable and tappable on the Watch Companion stage without vanishing instantly.
+     */
+    fun findActiveDisplayCueIndex(
+        cues: List<ScoredCue>,
+        timeMs: Long,
+        extraHoldMs: Long = 1_500L,
+    ): Int {
+        if (cues.isEmpty()) return -1
+        val lastStarted = findLastCueStartingAtOrBefore(cues, timeMs)
+        if (lastStarted < 0) return -1
+        val cue = cues[lastStarted]
+        val nextStart = cues.getOrNull(lastStarted + 1)?.startMs
+        val effectiveEnd = app.tatani.android.tvsync.TvSyncEngine.computeEffectiveCueDisplayEndMs(
+            startMs = cue.startMs,
+            rawEndMs = cue.endMs,
+            textLength = cue.text.length,
+            nextCueStartMs = nextStart,
+            extraHoldMs = extraHoldMs,
+        )
+        return if (timeMs <= effectiveEnd) lastStarted else -1
+    }
+
+    /**
      * Returns the currently active cue index, or if in a silent gap, the most recently spoken cue.
      */
     fun findMostRecentOrActiveCueIndex(cues: List<ScoredCue>, timeMs: Long): Int =

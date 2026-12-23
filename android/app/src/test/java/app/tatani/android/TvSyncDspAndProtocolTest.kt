@@ -156,7 +156,7 @@ class TvSyncDspAndProtocolTest {
     }
 
     @Test
-    fun `TvVoiceActivityDetector detects post-HDCP auto-pause and discriminates syllabic speech from silence`() {
+    fun `TvVoiceActivityDetector ignores quiet anime dramatic pauses and only auto-pauses on sustained post-HDCP digital zero`() {
         val vad = TvVoiceActivityDetector(historyCapacityBins = 600)
         val sr = 16_000
         val frames = ArrayList<VadFrameOutput>()
@@ -174,23 +174,34 @@ class TvSyncDspAndProtocolTest {
         assertEquals(10, frames.size)
         assertFalse(frames.last().isAutoPaused)
         assertTrue("Active speech-band modulation should yield high speech probability", frames.last().speechProbability > 0.45f)
-        val historyBeforePause = vad.activeBinCount()
-        assertEquals(10, historyBeforePause)
+        assertEquals(10, vad.activeBinCount())
 
-        // 2. Feed 0.6s (6 bins) of digital post-HDCP pause silence (rawRms < 35)
+        // 2. Feed 2.0s (20 bins) of quiet dramatic anime room-tone (RMS ~ 22, previously < 35 false-paused!)
+        val quietDramaticPause = ShortArray(sr / 10) { i ->
+            (sin(2.0 * PI * 420.0 * i / sr) * 31.0).toInt().toShort()
+        }
+        repeat(20) {
+            vad.acceptPcm(quietDramaticPause, sr) { frames += it }
+        }
+        assertFalse("Quiet dramatic room-tone must NEVER false-pause or drift the clock", frames.last().isAutoPaused)
+        assertEquals(30, vad.activeBinCount())
+
+        // 3. Feed 1.6s (16 bins) of literal digital post-HDCP stream mute (rawRms == 0 < 4.5)
         val silentFrame = ShortArray(sr / 10) { 0 }
-        repeat(6) {
+        repeat(16) {
             vad.acceptPcm(silentFrame, sr) { frames += it }
         }
-        assertTrue("5+ silent 100ms bins must trigger post-HDCP auto-pause", frames.last().isAutoPaused)
-        assertTrue("VAD correlation ring must freeze while paused", vad.activeBinCount() <= 14)
+        assertTrue("15+ digital-zero 100ms bins (1.5s) must trigger post-HDCP auto-pause", frames.last().isAutoPaused)
+        val binsWhilePaused = vad.activeBinCount()
 
-        // 3. Feed active audio (rawRms >= 60) -> auto-resumes immediately
+        // 4. Feed active audio -> auto-resumes immediately, and backfillSilentBins preserves phase
         val resumeFrame = ShortArray(sr / 10) { i ->
             (sin(2.0 * PI * 1100.0 * i / sr) * 4000.0).toInt().toShort()
         }
         vad.acceptPcm(resumeFrame, sr) { frames += it }
-        assertFalse("Audio rawRms >= 60 must auto-resume immediately", frames.last().isAutoPaused)
+        assertFalse("Audio rawRms >= 16 must auto-resume immediately", frames.last().isAutoPaused)
+        vad.backfillSilentBins(2)
+        assertEquals(binsWhilePaused + 1 + 2, vad.activeBinCount())
     }
 
     @Test
@@ -412,5 +423,76 @@ class TvSyncDspAndProtocolTest {
         assertEquals(1, parsed.size)
         assertFalse(parsed.first().text.contains('\u202A'))
         assertTrue(parsed.first().text.contains("ORIGINAL STORY BY"))
+    }
+
+    @Test
+    fun `SubtitleTrackAligner piecewise-aligns English SRT with different intro and eyecatch commercial offsets onto Japanese timestamps`() {
+        val jpCues = ArrayList<RawTimedCue>()
+        val enCues = ArrayList<RawTimedCue>()
+
+        // Part A (00:10 .. 11:30): English Netflix release runs +4,200ms later due to Netflix bumper + 180ms subber lead
+        var tMs = 10_000L
+        var idx = 0
+        while (tMs < 690_000L) {
+            val dur = 1_100L + ((idx * 617L + idx * idx * 83L) % 2_600L)
+            val gap = 450L + ((idx * 941L + 29L) % 3_200L)
+            jpCues += RawTimedCue(tMs, tMs + dur, "前半セリフ$idx")
+            enCues += RawTimedCue(tMs + 4_200L - 180L, tMs + dur + 4_200L - 120L, "Part A line $idx")
+            tMs += dur + gap
+            idx++
+        }
+
+        // Mid-episode eyecatch / commercial break silent gap at ~11:35 (690s .. 708s)
+        tMs = 708_000L
+
+        // Part B (11:48 .. 23:30): Japanese TV rip had a longer commercial gap, so English is now only +1,600ms shifted!
+        while (tMs < 1_410_000L) {
+            val dur = 1_050L + ((idx * 571L + idx * idx * 107L) % 2_700L)
+            val gap = 480L + ((idx * 887L + 53L) % 3_400L)
+            jpCues += RawTimedCue(tMs, tMs + dur, "後半セリフ$idx")
+            enCues += RawTimedCue(tMs + 1_600L + 150L, tMs + dur + 1_600L + 110L, "Part B line $idx")
+            tMs += dur + gap
+            idx++
+        }
+
+        val aligned = app.tatani.android.tvsync.SubtitleTrackAligner.alignSecondaryToPrimary(jpCues, enCues)
+        assertEquals(enCues.size, aligned.size)
+
+        val maxStartErrorMs = jpCues.indices.maxOf { i -> abs(aligned[i].startMs - jpCues[i].startMs) }
+        assertTrue(
+            "Piecewise cross-correlation + local boundary snap must align both Part A and Part B within 150ms (got ${maxStartErrorMs}ms)",
+            maxStartErrorMs <= 150L,
+        )
+    }
+
+    @Test
+    fun `TvSyncEngine evaluatePeriodicGlobalVoiceResync snaps automatically when user skips intro or seeks ahead`() {
+        val highConfidenceSkipMatch = app.tatani.android.tvsync.GlobalNccMatch(
+            bestStartBin = 1170,
+            endPlaybackMs = 142_000L, // User skipped 90s OP from 52s -> 142s
+            pearsonR = 0.61f,
+            runnerUpR = 0.34f,
+            margin = 0.27f,
+            windowSeconds = 25.0f,
+        )
+        val decision = TvSyncEngine.evaluatePeriodicGlobalVoiceResync(
+            globalMatch = highConfidenceSkipMatch,
+            currentPlaybackMs = 52_000L,
+            expectedPositionR = 0.05f,
+            prevCandidateEndMs = -1L,
+            elapsedSincePrevCandidateMs = 0L,
+        )
+        assertEquals(TvSyncEngine.PeriodicResyncDecision.SNAP_NOW, decision)
+
+        // When current playback is already within <= 6s (handled smoothly by 2s localSearch), global resync stays quiet
+        val nearbyMatch = highConfidenceSkipMatch.copy(endPlaybackMs = 55_000L)
+        val keepDecision = TvSyncEngine.evaluatePeriodicGlobalVoiceResync(
+            globalMatch = nearbyMatch,
+            currentPlaybackMs = 52_000L,
+            expectedPositionR = 0.55f,
+            prevCandidateEndMs = -1L,
+            elapsedSincePrevCandidateMs = 0L,
+        )
+        assertEquals(TvSyncEngine.PeriodicResyncDecision.KEEP_CURRENT, keepDecision)
     }
 }

@@ -92,6 +92,20 @@ class TvVoiceActivityDetector(
     fun activeBinCount(): Int = vadCount
 
     /**
+     * Restores [count] zero-speech bins when a short (< 4s) mid-episode digital-zero cut (e.g. eyecatch
+     * fade to black) resumes, keeping the VAD ring buffer 1:1 time-aligned with real video playback.
+     */
+    @Synchronized
+    fun backfillSilentBins(count: Int) {
+        val clamped = count.coerceIn(0, vadRing.size)
+        repeat(clamped) {
+            vadRing[vadWritePos] = 0.0f
+            vadWritePos = (vadWritePos + 1) % vadRing.size
+            if (vadCount < vadRing.size) vadCount++
+        }
+    }
+
+    /**
      * Returns the latest [maxBins] active (non-paused) 10 Hz speech probability bins in chronological order.
      */
     @Synchronized
@@ -316,8 +330,8 @@ class TvVoiceActivityDetector(
     }
 
     companion object {
-        const val AUTO_PAUSE_RAW_RMS = 35.0f
-        const val AUTO_RESUME_RAW_RMS = 60.0f
-        const val AUTO_PAUSE_SILENT_BINS = 5 // 0.5 seconds @ 10 Hz
+        const val AUTO_PAUSE_RAW_RMS = 4.5f
+        const val AUTO_RESUME_RAW_RMS = 16.0f
+        const val AUTO_PAUSE_SILENT_BINS = 15 // 1.5 seconds of true digital zero @ 10 Hz
     }
 }

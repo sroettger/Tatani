@@ -13,10 +13,14 @@ import app.tatani.android.data.remote.WatchExplainLineDto
 import app.tatani.android.data.remote.WatchExplainRequestDto
 import app.tatani.android.data.remote.WatchExplainUnknownWordDto
 import app.tatani.android.domain.SrsEngine
+import app.tatani.android.tvsync.SubtitleTrackAligner
+import app.tatani.android.tvsync.TvOverlayTrackMode
 import app.tatani.android.tvsync.TvSyncPhase
+import app.tatani.android.tvsync.TvSyncUiState
 import app.tatani.android.watch.CueWordToken
 import app.tatani.android.watch.LookaheadAlert
 import app.tatani.android.watch.RawCueWithTokens
+import app.tatani.android.watch.RawTimedCue
 import app.tatani.android.watch.ScoredCue
 import app.tatani.android.watch.SpeechRecognizerManager
 import app.tatani.android.watch.VoiceInputPhase
@@ -39,12 +43,16 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
+import kotlin.math.abs
 
 data class ExplainPanelState(
     val isOpen: Boolean = false,
@@ -73,6 +81,8 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     private val app = application as TataniApp
     val repository = app.repository
     val sessionStore = app.sessionStore
+    val tvSyncEngine = app.tvSyncEngine
+    val clipAudioPlayer = app.clipAudioPlayer
     val tts = JapaneseTtsManager(application)
     val castDiscovery = CastDiscoveryManager(application)
     val castClient = CastV2Client()
@@ -82,9 +92,16 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     val episodeId: StateFlow<String> = _episodeId.asStateFlow()
 
     val castState: StateFlow<CastSessionState> = castClient.state
+    val tvSyncState: StateFlow<TvSyncUiState> = tvSyncEngine.state
     val discoveredDevices: StateFlow<List<CastLanDevice>> = castDiscovery.devices
     val castScanning: StateFlow<Boolean> = castDiscovery.scanning
     val maturityThresholdDays: StateFlow<Int> = sessionStore.watchMaturityDays
+
+    private val _tvTrackLoading = MutableStateFlow(false)
+    val tvTrackLoading: StateFlow<Boolean> = _tvTrackLoading.asStateFlow()
+
+    private val _tvTrackNotice = MutableStateFlow<String?>(null)
+    val tvTrackNotice: StateFlow<String?> = _tvTrackNotice.asStateFlow()
 
     val voicePhase: StateFlow<VoiceInputPhase> = speech.phase
     val voicePartialText: StateFlow<String> = speech.partialText
@@ -118,6 +135,12 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     private val _selectedWordCard = MutableStateFlow<WordCardEntity?>(null)
     val selectedWordCard: StateFlow<WordCardEntity?> = _selectedWordCard.asStateFlow()
 
+    private val _selectedWordCue = MutableStateFlow<ScoredCue?>(null)
+    val selectedWordCue: StateFlow<ScoredCue?> = _selectedWordCue.asStateFlow()
+
+    private val _lastSavedClipPath = MutableStateFlow<String?>(null)
+    val lastSavedClipPath: StateFlow<String?> = _lastSavedClipPath.asStateFlow()
+
     private val _undoMutation = MutableStateFlow<UndoWordMutation?>(null)
     val undoMutation: StateFlow<UndoWordMutation?> = _undoMutation.asStateFlow()
 
@@ -134,6 +157,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     private var consecutivePrevSteps = 0
     private var lastRewindTargetIndex: Int? = null
     private var autoReconnectAttempted = false
+    private val inFlightSecondaryFetches = HashSet<String>()
 
     val episodeMeta: StateFlow<LibraryEpisodeEntity?> = combine(
         _episodeId,
@@ -160,6 +184,18 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     }.flatMapLatest { (epId, lang) ->
         if (epId.isBlank()) flowOf(emptyList())
         else repository.observeEpisodeCues(epId, lang)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val secondaryTvCues: StateFlow<List<RawTimedCue>> = combine(
+        _episodeId,
+        sessionStore.tvTranslationLang,
+    ) { epId, lang ->
+        epId to lang.trim().lowercase().ifEmpty { "en" }
+    }.flatMapLatest { (epId, lang) ->
+        if (epId.isBlank()) flowOf(emptyList())
+        else repository.observeTvOverlayTrack(epId, lang).map { entities ->
+            entities.map { RawTimedCue(startMs = it.startMs, endMs = it.endMs, text = it.text) }
+        }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val scoredTimeline: StateFlow<List<ScoredCue>> = combine(
@@ -191,6 +227,24 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    /**
+     * Secondary translation cues (English/German/etc.) piecewise cross-correlated onto the primary
+     * Japanese cue timestamps so stage translations and mining dialogs match even across Netflix/TV cuts.
+     */
+    val alignedSecondaryTvCues: StateFlow<List<RawTimedCue>> = combine(
+        scoredTimeline,
+        secondaryTvCues,
+    ) { primary, secondary ->
+        if (secondary.isEmpty()) return@combine emptyList()
+        if (primary.isEmpty()) return@combine secondary
+        SubtitleTrackAligner.alignSecondaryToPrimary(
+            primaryCues = primary.map { RawTimedCue(it.startMs, it.endMs, it.text) },
+            secondaryCues = secondary,
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val justLearnedWords: StateFlow<Set<String>> = deckCards
         .combine(_episodeId) { cards, _ ->
             val now = System.currentTimeMillis()
@@ -206,6 +260,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
     init {
+        // 1. Chromecast -> WatchCompanion Clock (+ forward authoritative Cast clock to TV X11 overlay!)
         viewModelScope.launch {
             combine(castState, _forceManualClock) { cast, forceManual ->
                 cast to forceManual
@@ -219,44 +274,107 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
                         forceManualMode = forceManual,
                     )
                 }
+                syncTvEngineWithCastAuthority(cast = cast, forceManual = forceManual)
             }
         }
 
-        // Bridge Samsung TV Live Sync audio clock when active for this episode without Cast
+        // 2. Keep TvSyncEngine's loaded primary + secondary cues refreshed when active for this episode
         viewModelScope.launch {
-            combine(app.tvSyncEngine.state, _episodeId, castState, _forceManualClock) { tv, epId, cast, forceManual ->
-                val useTvClock = tv.active &&
+            combine(
+                _episodeId,
+                scoredTimeline,
+                secondaryTvCues,
+                tvSyncState.map { it.active to it.episodeId },
+            ) { epId, primary, secondary, (tvActive, tvEpId) ->
+                if (tvActive && epId.isNotBlank() && tvEpId == epId && (primary.isNotEmpty() || secondary.isNotEmpty())) {
+                    primary to secondary
+                } else {
+                    null
+                }
+            }.collect { pair ->
+                if (pair != null) {
+                    tvSyncEngine.updateLoadedCues(pair.first, pair.second)
+                }
+            }
+        }
+
+        // 3. On-Device TV Voice Sync -> WatchCompanion Clock (when Chromecast is NOT driving)
+        viewModelScope.launch {
+            combine(tvSyncState, _episodeId, castState, _forceManualClock) { tv, epId, cast, forceManual ->
+                val useTvVoiceClock = tv.active &&
+                    !tv.usingCastClock &&
                     epId.isNotBlank() &&
                     tv.episodeId == epId &&
                     (tv.phase == TvSyncPhase.LOCKED || tv.phase == TvSyncPhase.PAUSED) &&
                     !forceManual &&
-                    (!cast.isConnected || cast.drmTimeHidden || cast.mediaSessionId == null)
-                if (useTvClock) tv else null
+                    !isCastClockAuthoritative(cast, forceManual)
+                if (useTvVoiceClock) tv else null
             }.collect { tv ->
                 if (tv != null) {
                     val nowElapsed = SystemClock.elapsedRealtime()
+                    val wantPlaying = tv.phase == TvSyncPhase.LOCKED
                     _clockSnapshot.update { prev ->
-                        prev.copy(
-                            mode = ClockSourceMode.LOCAL_MANUAL,
-                            isPlaying = tv.phase == TvSyncPhase.LOCKED,
-                            anchorRawVideoMs = tv.playbackTimeMs,
-                            anchorElapsedMs = nowElapsed,
-                            subtitleOffsetMs = tv.userOffsetMs,
-                        )
+                        val curRaw = prev.computeRawVideoMs(nowElapsed)
+                        if (prev.mode == ClockSourceMode.LOCAL_MANUAL &&
+                            prev.isPlaying == wantPlaying &&
+                            prev.subtitleOffsetMs == tv.userOffsetMs &&
+                            abs(curRaw - tv.playbackTimeMs) <= 80L
+                        ) {
+                            prev
+                        } else {
+                            prev.copy(
+                                mode = ClockSourceMode.LOCAL_MANUAL,
+                                isPlaying = wantPlaying,
+                                anchorRawVideoMs = tv.playbackTimeMs,
+                                anchorElapsedMs = nowElapsed,
+                                subtitleOffsetMs = tv.userOffsetMs,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Keep selectedWordCard reactive when SRS grades update Room
+        // 4. Keep selectedWordCard reactive when SRS grades update Room
         viewModelScope.launch {
             deckCards.collect { cards ->
                 val current = _selectedWordCard.value ?: return@collect
                 val updated = cards.firstOrNull { it.word == current.word }
                 if (updated != null && updated != current) {
                     _selectedWordCard.value = updated
+                    _lastSavedClipPath.value = existingClipPathForCard(updated)
                 }
             }
+        }
+    }
+
+    private fun isCastClockAuthoritative(cast: CastSessionState, forceManual: Boolean): Boolean =
+        !forceManual && cast.isConnected && !cast.drmTimeHidden && cast.mediaSessionId != null
+
+    private fun syncTvEngineWithCastAuthority(
+        cast: CastSessionState = castState.value,
+        forceManual: Boolean = _forceManualClock.value,
+    ) {
+        val tv = tvSyncState.value
+        val epId = _episodeId.value
+        if (!tv.active || epId.isBlank() || tv.episodeId != epId) return
+
+        val snap = _clockSnapshot.value
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (isCastClockAuthoritative(cast, forceManual)) {
+            tvSyncEngine.updateExternalCastClock(
+                isCastAuthoritative = true,
+                castRawVideoMs = snap.computeRawVideoMs(nowElapsed),
+                castIsPlaying = snap.isPlaying,
+                castOffsetMs = snap.subtitleOffsetMs,
+            )
+        } else {
+            tvSyncEngine.updateExternalCastClock(
+                isCastAuthoritative = false,
+                castRawVideoMs = 0L,
+                castIsPlaying = false,
+                castOffsetMs = snap.subtitleOffsetMs,
+            )
         }
     }
 
@@ -269,8 +387,11 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
             _forcedRevealCueIndex.value = null
             _peekCueIndex.value = null
             _selectedWordCard.value = null
+            _selectedWordCue.value = null
+            _lastSavedClipPath.value = null
             _dismissedLookaheadKeys.value = emptySet()
             _missedFeedback.value = null
+            _tvTrackNotice.value = null
             closeExplainPanel(resumePlayback = false)
         }
 
@@ -298,6 +419,133 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         }
 
         loadEpisodeCues(forceRefresh = false)
+
+        // Automatically pre-fetch secondary English/translation track in background
+        val transLang = sessionStore.tvTranslationLang.value.trim().lowercase().ifEmpty { "en" }
+        val learningLang = sessionStore.session.value?.learningLanguage?.trim()?.lowercase() ?: "ja"
+        if (transLang != learningLang) {
+            fetchSecondaryTvTrackInBackground(targetEpisodeId, transLang, silent = true)
+        }
+
+        // If TV Screen Subtitles were already active on another episode, seamlessly switch to this episode
+        val activeTv = tvSyncState.value
+        if (activeTv.active && activeTv.episodeId != targetEpisodeId && activeTv.overlayTrackMode != TvOverlayTrackMode.OFF) {
+            selectTvScreenMode(activeTv.overlayTrackMode)
+        } else {
+            syncTvEngineWithCastAuthority()
+        }
+    }
+
+    /**
+     * Unified TV Screen Subtitles selector (`Off | Japanese | Smart | English | Both`).
+     * Automatically pairs with Chromecast's `0 ms`-drift clock when casting, or falls back to
+     * on-device `:8892` TV Voice Sync when watching native TV apps (Netflix/HDMI).
+     */
+    fun selectTvScreenMode(mode: TvOverlayTrackMode) {
+        val epId = _episodeId.value.takeIf { it.isNotBlank() } ?: return
+        _tvTrackNotice.value = null
+
+        if (mode == TvOverlayTrackMode.OFF) {
+            tvSyncEngine.setOverlayTrackMode(TvOverlayTrackMode.OFF)
+            tvSyncEngine.stopSync()
+            return
+        }
+
+        tvSyncEngine.setOverlayTrackMode(mode)
+
+        viewModelScope.launch {
+            val primary = if (scoredTimeline.value.isNotEmpty()) {
+                scoredTimeline.value
+            } else {
+                _tvTrackLoading.value = true
+                val res = repository.ensureEpisodeCuesLoaded(epId)
+                _tvTrackLoading.value = false
+                res.onFailure { err ->
+                    _tvTrackNotice.value = err.message ?: "Load episode subtitles first to display on TV."
+                    return@launch
+                }
+                scoredTimeline.first { it.isNotEmpty() }
+            }
+
+            val transLang = sessionStore.tvTranslationLang.value.trim().lowercase().ifEmpty { "en" }
+            val secondary = if (secondaryTvCues.value.isNotEmpty()) {
+                secondaryTvCues.value
+            } else {
+                repository.getCachedTvOverlayTrack(epId, transLang)
+            }
+
+            val meta = episodeMeta.value
+            val title = meta?.let { "${it.animeTitle} · Ep ${it.episodeNumber}" } ?: "Watch Companion"
+
+            tvSyncEngine.startOrUpdateSession(
+                episodeId = epId,
+                animeId = meta?.animeId,
+                episodeTitle = title,
+                scoredCues = primary,
+                secondaryCues = secondary,
+                initialOffsetMs = _clockSnapshot.value.subtitleOffsetMs,
+                startForegroundService = true,
+            )
+            syncTvEngineWithCastAuthority()
+
+            val learningLang = sessionStore.session.value?.learningLanguage?.trim()?.lowercase() ?: "ja"
+            if (secondary.isEmpty() && transLang != learningLang) {
+                val explicit = mode == TvOverlayTrackMode.TRANSLATION || mode == TvOverlayTrackMode.DUAL
+                fetchSecondaryTvTrackInBackground(epId, transLang, silent = !explicit)
+            }
+        }
+    }
+
+    fun resyncTvVoice() {
+        tvSyncEngine.resync()
+    }
+
+    fun triggerTvAiLockNow() {
+        tvSyncEngine.triggerAiLockNow()
+    }
+
+    private fun fetchSecondaryTvTrackInBackground(
+        episodeId: String,
+        transLang: String,
+        silent: Boolean,
+    ) {
+        val normLang = transLang.trim().lowercase().ifEmpty { "en" }
+        val fetchKey = "$episodeId:$normLang"
+        viewModelScope.launch {
+            if (repository.getCachedTvOverlayTrack(episodeId, normLang).isNotEmpty()) return@launch
+            synchronized(inFlightSecondaryFetches) {
+                if (!inFlightSecondaryFetches.add(fetchKey)) return@launch
+            }
+            try {
+                _tvTrackLoading.value = true
+                val res = repository.loadOrFetchTvOverlayTrack(episodeId, normLang)
+                res.onFailure {
+                    if (!silent) {
+                        _tvTrackNotice.value =
+                            "Couldn't auto-find ${normLang.uppercase()} subtitles — tap \"Load .srt\" to import."
+                    }
+                }
+            } finally {
+                synchronized(inFlightSecondaryFetches) {
+                    inFlightSecondaryFetches.remove(fetchKey)
+                    _tvTrackLoading.value = inFlightSecondaryFetches.isNotEmpty()
+                }
+            }
+        }
+    }
+
+    fun importSecondaryTvSubtitleFile(subtitleText: String) {
+        val epId = _episodeId.value.takeIf { it.isNotBlank() } ?: return
+        val transLang = sessionStore.tvTranslationLang.value
+        viewModelScope.launch {
+            _tvTrackLoading.value = true
+            _tvTrackNotice.value = null
+            val res = repository.importCustomTvOverlayTrack(epId, transLang, subtitleText)
+            _tvTrackLoading.value = false
+            res.onFailure { err ->
+                _tvTrackNotice.value = err.message ?: "Couldn't parse TV translation subtitle file."
+            }
+        }
     }
 
     fun loadEpisodeCues(forceRefresh: Boolean = false) {
@@ -375,6 +623,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
                 )
             }
         }
+        syncTvEngineWithCastAuthority(forceManual = manual)
     }
 
     fun setMaturityThresholdDays(days: Int) {
@@ -394,34 +643,63 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         _clockSnapshot.update { PlaybackClockTransitions.withSubtitleOffset(it, offsetMs) }
         val key = offsetScopeKey(episodeMeta.value, _episodeId.value)
         sessionStore.setSubtitleOffsetMs(key, offsetMs)
+        sessionStore.setTvSyncOffsetMs(key, offsetMs)
+        if (tvSyncState.value.active && tvSyncState.value.episodeId == _episodeId.value) {
+            tvSyncEngine.setUserOffsetDirectMs(offsetMs)
+            syncTvEngineWithCastAuthority()
+        }
     }
 
     /**
-     * 1-tap "Sync Here" on any line in the episode transcript:
+     * Explicit "Sync Here" on any line in the Episode Transcript modal:
      * - When synced to live Chromecast, locks `subtitleOffsetMs` so the TV's current timestamp
      *   immediately matches [cue.startMs].
+     * - When synced via On-Device TV Voice Sync, locks `TvSyncEngine` directly to [cue.startMs].
      * - When using Manual Local Clock, jumps the manual clock straight to [cue.startMs] and plays.
      */
     fun syncToCueLine(cue: ScoredCue) {
         val nowElapsed = SystemClock.elapsedRealtime()
         val snap = _clockSnapshot.value
-        if (snap.mode == ClockSourceMode.CAST_LIVE && !_forceManualClock.value && castState.value.isConnected) {
-            val newOffset = PlaybackClockTransitions.computeOffsetToAlignCue(snap, cue.startMs, nowElapsed)
-            applySubtitleOffset(newOffset)
-        } else {
-            val rawTarget = (cue.startMs - snap.subtitleOffsetMs).coerceAtLeast(0L)
-            _clockSnapshot.update {
-                PlaybackClockTransitions.seekRawVideoMs(
-                    prev = it,
-                    targetRawVideoMs = rawTarget,
-                    nowElapsedMs = nowElapsed,
-                    resumePlay = true,
-                )
+        val tv = tvSyncState.value
+        val isTvVoiceDriving = tv.active &&
+            tv.episodeId == _episodeId.value &&
+            !tv.usingCastClock &&
+            !_forceManualClock.value
+
+        when {
+            snap.mode == ClockSourceMode.CAST_LIVE && !_forceManualClock.value && castState.value.isConnected -> {
+                val newOffset = PlaybackClockTransitions.computeOffsetToAlignCue(snap, cue.startMs, nowElapsed)
+                applySubtitleOffset(newOffset)
+            }
+            isTvVoiceDriving -> {
+                tvSyncEngine.manualLockToCueStartMs(cue.startMs)
+            }
+            else -> {
+                val rawTarget = (cue.startMs - snap.subtitleOffsetMs).coerceAtLeast(0L)
+                _clockSnapshot.update {
+                    PlaybackClockTransitions.seekRawVideoMs(
+                        prev = it,
+                        targetRawVideoMs = rawTarget,
+                        nowElapsedMs = nowElapsed,
+                        resumePlay = true,
+                    )
+                }
             }
         }
     }
 
     fun togglePlayPause() {
+        val tv = tvSyncState.value
+        val isTvVoiceDriving = tv.active &&
+            tv.episodeId == _episodeId.value &&
+            !tv.usingCastClock &&
+            !_forceManualClock.value &&
+            !castState.value.canControlMedia
+        if (isTvVoiceDriving) {
+            // TV playback is controlled by the physical TV remote; avoid desyncing the voice-locked clock
+            return
+        }
+
         val nowElapsed = SystemClock.elapsedRealtime()
         val snap = _clockSnapshot.value
         val nextPlaying = !snap.isPlaying
@@ -432,6 +710,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
                 isPlaying = nextPlaying,
             )
         }
+        syncTvEngineWithCastAuthority()
         if (!_forceManualClock.value && castState.value.canControlMedia) {
             viewModelScope.launch {
                 if (nextPlaying) castClient.play() else castClient.pause()
@@ -440,6 +719,14 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun pausePlaybackImmediate() {
+        val tv = tvSyncState.value
+        val isTvVoiceDriving = tv.active &&
+            tv.episodeId == _episodeId.value &&
+            !tv.usingCastClock &&
+            !_forceManualClock.value &&
+            !castState.value.canControlMedia
+        if (isTvVoiceDriving) return
+
         val nowElapsed = SystemClock.elapsedRealtime()
         val wasPlaying = _clockSnapshot.value.isPlaying
         _clockSnapshot.update { prev ->
@@ -449,6 +736,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
                 isPlaying = false,
             )
         }
+        syncTvEngineWithCastAuthority()
         if (!_forceManualClock.value &&
             castState.value.canControlMedia &&
             (wasPlaying || castState.value.playerState == "PLAYING" || castState.value.playerState == "BUFFERING")
@@ -458,6 +746,14 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     }
 
     fun resumePlaybackImmediate() {
+        val tv = tvSyncState.value
+        val isTvVoiceDriving = tv.active &&
+            tv.episodeId == _episodeId.value &&
+            !tv.usingCastClock &&
+            !_forceManualClock.value &&
+            !castState.value.canControlMedia
+        if (isTvVoiceDriving) return
+
         val nowElapsed = SystemClock.elapsedRealtime()
         _clockSnapshot.update { prev ->
             prev.copy(
@@ -466,6 +762,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
                 isPlaying = true,
             )
         }
+        syncTvEngineWithCastAuthority()
         if (!_forceManualClock.value && castState.value.canControlMedia) {
             viewModelScope.launch { castClient.play() }
         }
@@ -482,6 +779,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
                 resumePlay = resumePlay,
             )
         }
+        syncTvEngineWithCastAuthority()
         if (!_forceManualClock.value && castState.value.canControlMedia) {
             viewModelScope.launch {
                 castClient.seek(
@@ -497,7 +795,14 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         val forcedIdx = _forcedRevealCueIndex.value
         if (forcedIdx != null && _selectedWordCard.value == null && !_explainState.value.isOpen) {
             val cue = cues.getOrNull(forcedIdx)
-            if (cue == null || effectiveCueMs > cue.endMs + 450L) {
+            val tvVoiceOnly = tvSyncState.value.active &&
+                tvSyncState.value.episodeId == _episodeId.value &&
+                !tvSyncState.value.usingCastClock &&
+                !castState.value.canControlMedia
+            // When inspecting a previous line during native TV Voice Sync (without Cast seek), hold it for
+            // the user until they tap the stage or 6s after the current live line moves on.
+            val holdPastEndMs = if (tvVoiceOnly) 6_000L else 1_200L
+            if (cue == null || (effectiveCueMs > cue.endMs + holdPastEndMs && !tvVoiceOnly)) {
                 _forcedRevealCueIndex.value = null
                 consecutivePrevSteps = 0
                 lastRewindTargetIndex = null
@@ -507,14 +812,24 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         val peekIdx = _peekCueIndex.value
         if (peekIdx != null && _selectedWordCard.value == null) {
             val cue = cues.getOrNull(peekIdx)
-            val activeIdx = WatchComprehensionEngine.findActiveCueIndex(cues, effectiveCueMs)
-            if (cue == null || (activeIdx >= 0 && activeIdx != peekIdx && effectiveCueMs > cue.endMs + 300L)) {
+            val activeIdx = WatchComprehensionEngine.findActiveDisplayCueIndex(cues, effectiveCueMs)
+            if (cue == null || (activeIdx >= 0 && activeIdx != peekIdx && effectiveCueMs > cue.endMs + 1_200L)) {
                 _peekCueIndex.value = null
             }
         }
     }
 
     fun toggleStagePeek(effectiveCueMs: Long) {
+        if (_forcedRevealCueIndex.value != null &&
+            !castState.value.canControlMedia &&
+            tvSyncState.value.active &&
+            !tvSyncState.value.usingCastClock
+        ) {
+            _forcedRevealCueIndex.value = null
+            consecutivePrevSteps = 0
+            lastRewindTargetIndex = null
+            return
+        }
         if (_peekCueIndex.value != null) {
             _peekCueIndex.value = null
             return
@@ -566,12 +881,23 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         _forcedRevealCueIndex.value = targetIdx
         _peekCueIndex.value = null
         _selectedWordCard.value = null
+        _selectedWordCue.value = null
 
-        val rawSeekMs = WatchComprehensionEngine.computeReplaySeekRawVideoMs(
-            cueStartMs = targetCue.startMs,
-            subtitleOffsetMs = _clockSnapshot.value.subtitleOffsetMs,
-        )
-        seekToRawVideoMs(rawSeekMs, resumePlay = true)
+        // Only seek the clock when Chromecast can actually seek the TV video (or in pure local manual mode).
+        // When watching native TV apps via On-Device Voice Sync, force-reveal the line on stage without
+        // desyncing the live TV subtitle clock!
+        val isTvVoiceDriving = tvSyncState.value.active &&
+            tvSyncState.value.episodeId == _episodeId.value &&
+            !tvSyncState.value.usingCastClock &&
+            !_forceManualClock.value &&
+            !castState.value.canControlMedia
+        if (!isTvVoiceDriving) {
+            val rawSeekMs = WatchComprehensionEngine.computeReplaySeekRawVideoMs(
+                cueStartMs = targetCue.startMs,
+                subtitleOffsetMs = _clockSnapshot.value.subtitleOffsetMs,
+            )
+            seekToRawVideoMs(rawSeekMs, resumePlay = true)
+        }
     }
 
     fun gradeLookahead(alert: LookaheadAlert, caught: Boolean) {
@@ -599,30 +925,110 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         _missedFeedback.value = null
     }
 
-    fun openWordPopover(token: CueWordToken, pausePlayback: Boolean = false) {
+    fun openWordPopover(token: CueWordToken, cue: ScoredCue? = null, pausePlayback: Boolean = false) {
         if (pausePlayback) {
             pausePlaybackImmediate()
         }
         _selectedWordCard.value = token.card
+        _selectedWordCue.value = cue
+        _lastSavedClipPath.value = existingClipPathForCard(token.card)
     }
 
-    fun openWordCardDirect(card: WordCardEntity) {
+    fun openWordCardDirect(card: WordCardEntity, cue: ScoredCue? = null) {
         _selectedWordCard.value = card
+        _selectedWordCue.value = cue
+        _lastSavedClipPath.value = existingClipPathForCard(card)
     }
 
     fun dismissWordPopover() {
         _selectedWordCard.value = null
+        _selectedWordCue.value = null
+        _lastSavedClipPath.value = null
     }
 
-    fun markForgotInTatani(card: WordCardEntity) {
+    fun canAttachLiveTvAudio(cue: ScoredCue?): Boolean {
+        if (cue == null) return false
+        return tvSyncEngine.isCueAvailableInAudioBuffer(
+            episodeId = _episodeId.value,
+            cueStartMs = cue.startMs,
+            cueEndMs = cue.endMs,
+        )
+    }
+
+    private fun existingClipPathForCard(card: WordCardEntity): String? =
+        repository.decodeContexts(card)
+            .firstOrNull { !it.audioClipPath.isNullOrBlank() && File(it.audioClipPath).exists() }
+            ?.audioClipPath
+
+    fun markForgotInTatani(
+        card: WordCardEntity,
+        cue: ScoredCue? = null,
+        includeTvAudio: Boolean = false,
+    ) {
+        val epId = _episodeId.value
+        val meta = episodeMeta.value
+        val alignedSec = alignedSecondaryTvCues.value
         viewModelScope.launch {
-            val prev = repository.markForgotInWatchOptimistic(card)
-            _undoMutation.value = UndoWordMutation(
-                card = card,
-                previousSnapshot = prev,
-                label = "Re-queued \"${card.word}\" for 4h SRS review",
-            )
+            if (cue != null && epId.isNotBlank()) {
+                val wavFile = if (includeTvAudio) {
+                    tvSyncEngine.captureCueAudioClipToFile(
+                        word = card.word,
+                        episodeId = epId,
+                        cueStartMs = cue.startMs,
+                        cueEndMs = cue.endMs,
+                    )
+                } else {
+                    null
+                }
+                val fallbackEn = cue.translationEn.ifBlank {
+                    findAlignedTranslationForCue(cue, alignedSec).orEmpty()
+                }
+                val prev = repository.mineWordWithTvClipOptimistic(
+                    card = card,
+                    cueText = cue.text,
+                    cueTranslationEn = fallbackEn,
+                    episodeId = epId,
+                    animeTitle = meta?.animeTitle ?: card.animeTitle,
+                    episodeNumber = meta?.episodeNumber ?: card.episodeNumber,
+                    audioClipPath = wavFile?.absolutePath,
+                )
+                if (wavFile != null) {
+                    _lastSavedClipPath.value = wavFile.absolutePath
+                }
+                _undoMutation.value = UndoWordMutation(
+                    card = card,
+                    previousSnapshot = prev,
+                    label = if (wavFile != null) {
+                        "Saved \"${card.word}\" + TV Audio Clip (4h)"
+                    } else {
+                        "Re-queued \"${card.word}\" for 4h SRS review"
+                    },
+                )
+            } else {
+                val prev = repository.markForgotInWatchOptimistic(card)
+                _undoMutation.value = UndoWordMutation(
+                    card = card,
+                    previousSnapshot = prev,
+                    label = "Re-queued \"${card.word}\" for 4h SRS review",
+                )
+            }
         }
+    }
+
+    private fun findAlignedTranslationForCue(cue: ScoredCue, alignedSec: List<RawTimedCue>): String? {
+        if (alignedSec.isEmpty()) return null
+        var best: RawTimedCue? = null
+        var bestOverlap = Long.MIN_VALUE
+        for (sec in alignedSec) {
+            if (sec.startMs > cue.endMs + 700L) break
+            if (sec.endMs < cue.startMs - 700L) continue
+            val overlap = minOf(cue.endMs, sec.endMs) - maxOf(cue.startMs, sec.startMs)
+            if (overlap > bestOverlap && overlap >= -500L) {
+                bestOverlap = overlap
+                best = sec
+            }
+        }
+        return best?.text
     }
 
     fun markKnownInTatani(card: WordCardEntity) {
