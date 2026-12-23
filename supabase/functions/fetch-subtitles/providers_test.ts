@@ -1,6 +1,6 @@
 import { assertEquals, assert } from "https://deno.land/std@0.224.0/assert/mod.ts";
 import { zipSync } from "https://esm.sh/fflate@0.8.2";
-import { providersFor, scoreEpisodeFilename } from "./providers.ts";
+import { providersFor, rankOpenSubtitlesPublicItems, scoreEpisodeFilename } from "./providers.ts";
 import {
   cleanSubtitleDialogue,
   decodeSubtitleBytes,
@@ -131,4 +131,41 @@ Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,（笑）
 Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,(フェルン) 行きましょう\\N早く！
 `;
   assertEquals(cleanSubtitleDialogue(ass), "行きましょう 早く！");
+
+  // Netflix WebRip SRTs embed U+202A BiDi directional control chars that must be stripped
+  const netflixSrt = "1\n00:00:01,000 --> 00:00:03,000\n\u202AORIGINAL STORY BY\u202C\n";
+  assertEquals(cleanSubtitleDialogue(netflixSrt), "ORIGINAL STORY BY");
+});
+
+Deno.test("opensubtitles-public is available for English and ranks full UTF-8 dialogue tracks above Signs & Songs", () => {
+  const enProviders = providersFor("en").map((p) => p.name);
+  assert(enProviders.includes("opensubtitles-public"));
+
+  const ranked = rankOpenSubtitlesPublicItems(
+    [
+      {
+        id: "1",
+        url: "https://subs5.strem.io/en/file/1",
+        lang: "eng",
+        SubEncoding: "UTF-8",
+        subtitleFileName: "Frieren.S01E01.CR.Signs.and.Songs.en.srt",
+      },
+      {
+        id: "2",
+        url: "https://subs5.strem.io/en/file/2",
+        lang: "jpn",
+        SubEncoding: "UTF-8",
+        subtitleFileName: "Frieren.S01E01.ja.srt",
+      },
+      {
+        id: "3",
+        url: "https://subs5.strem.io/en/file/3",
+        lang: "eng",
+        SubEncoding: "UTF-8",
+        subtitleFileName: "Frieren.Beyond.Journeys.End.S01E01.WEBRip.NF.en.srt",
+      },
+    ],
+    "en",
+  );
+  assertEquals(ranked.map((r) => r.id), ["3", "1"]);
 });

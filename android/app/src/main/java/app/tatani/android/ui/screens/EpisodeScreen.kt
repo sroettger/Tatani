@@ -144,6 +144,7 @@ fun EpisodeScreen(
     val tvTrackLoading by viewModel.tvTrackLoading.collectAsState()
     val tvTrackNotice by viewModel.tvTrackNotice.collectAsState()
     val tvGeminiKey by viewModel.sessionStore.tvGeminiApiKey.collectAsState()
+    val tvTranslationLang by viewModel.sessionStore.tvTranslationLang.collectAsState()
 
     val scoredCuesFlow = remember(episodeId) { viewModel.observeScoredEpisodeCues(episodeId) }
     val scoredCues by scoredCuesFlow.collectAsState(initial = emptyList())
@@ -232,7 +233,7 @@ fun EpisodeScreen(
         }
     }
 
-    LaunchedEffect(episodeId, episodeWords.isNotEmpty()) {
+    LaunchedEffect(episodeId, episodeWords.isNotEmpty(), tvTranslationLang) {
         if (episodeWords.isNotEmpty()) {
             viewModel.ensureEpisodeTimelineLoaded(episodeId)
         }
@@ -1058,10 +1059,18 @@ private fun TvSubtitlesLiveView(
                                 state.overlayTrackMode == TvOverlayTrackMode.DUAL) &&
                             state.secondaryCueCount == 0
                         ) {
-                            SimpleActionPill(
-                                label = if (trackLoading) "Loading…" else "Load .srt",
-                                onClick = onImportSecondarySubtitle,
-                            )
+                            if (trackLoading) {
+                                Text(
+                                    text = "Fetching $transLabel…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = WashiMuted,
+                                )
+                            } else {
+                                SimpleActionPill(
+                                    label = "Load .srt",
+                                    onClick = onImportSecondarySubtitle,
+                                )
+                            }
                         }
 
                         if (hasGeminiKey && isActiveForEpisode && state.phase == TvSyncPhase.SEARCHING) {
@@ -1160,11 +1169,10 @@ private fun TvSubtitlesLiveView(
                     val isLiveLine = isActiveForEpisode && index == activeIdx
                     val isExpandedForWords = isLiveLine || index == inspectedIdx
 
-                    val secondaryMatch = remember(secondaryCues, cue.startMs, cue.endMs) {
-                        val mid = (cue.startMs + cue.endMs) / 2L
-                        secondaryCues.firstOrNull { mid in it.startMs..it.endMs }
+                    val secondaryMatchText = remember(secondaryCues, cue.startMs, cue.endMs) {
+                        findBestMatchingSecondaryCueText(secondaryCues, cue.startMs, cue.endMs)
                     }
-                    val displayTranslation = secondaryMatch?.text?.takeIf { it.isNotBlank() }
+                    val displayTranslation = secondaryMatchText?.takeIf { it.isNotBlank() }
                         ?: cue.translationEn.takeIf { it.isNotBlank() }
 
                     // Subtle inline color tinting for unknown/learning words — zero box clutter!
@@ -1543,6 +1551,44 @@ private fun formatCueTimestamp(ms: Long): String {
     val mins = totalSec / 60L
     val secs = totalSec % 60L
     return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+private fun findBestMatchingSecondaryCueText(
+    secondaryCues: List<RawTimedCue>,
+    startMs: Long,
+    endMs: Long,
+): String? {
+    if (secondaryCues.isEmpty()) return null
+    val windowStart = (startMs - 550L).coerceAtLeast(0L)
+    val windowEnd = endMs + 550L
+
+    var low = 0
+    var high = secondaryCues.lastIndex
+    var firstCandidate = secondaryCues.size
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        if (secondaryCues[mid].endMs >= windowStart) {
+            firstCandidate = mid
+            high = mid - 1
+        } else {
+            low = mid + 1
+        }
+    }
+
+    var bestCue: RawTimedCue? = null
+    var bestOverlap = Long.MIN_VALUE
+    var idx = firstCandidate
+    while (idx < secondaryCues.size) {
+        val sec = secondaryCues[idx]
+        if (sec.startMs > windowEnd) break
+        val overlap = minOf(endMs, sec.endMs) - maxOf(startMs, sec.startMs)
+        if (overlap > bestOverlap && overlap >= -450L) {
+            bestOverlap = overlap
+            bestCue = sec
+        }
+        idx++
+    }
+    return bestCue?.text
 }
 
 @Composable

@@ -157,8 +157,8 @@ export function cleanSingleDialogueLine(rawLine: string): string {
     .replace(/<rt\b[^>]*>[\s\S]*?<\/rt>/gi, "")
     .replace(/<rp\b[^>]*>[\s\S]*?<\/rp>/gi, "")
     .replace(/<[^>]+>/g, "");
-  // Decode HTML entities after tag removal.
-  line = decodeSubtitleHtmlEntities(line);
+  // Decode HTML entities after tag removal and strip invisible Unicode BiDi/zero-width formatting chars (e.g. Netflix U+202A).
+  line = decodeSubtitleHtmlEntities(line).replace(/[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, "");
   // Strip inline Kanji furigana like 漢字（かんじ） or 漢字(かんじ).
   line = line.replace(/([\u3400-\u4DBF\u4E00-\u9FFF々]+)[（(][\u3040-\u309Fー]+[）)]/g, "$1");
   line = line.replace(/[ \t]+/g, " ").trim();

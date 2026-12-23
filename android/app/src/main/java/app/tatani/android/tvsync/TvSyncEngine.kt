@@ -153,12 +153,12 @@ class TvSyncEngine(
         val savedOffset = sessionStore.getTvSyncOffsetMs(scopeKey)
         val tvIp = sessionStore.tvSyncIp.value
 
+        val initialMode = TvOverlayTrackMode.fromCode(sessionStore.tvOverlayTrackMode.value)
         synchronized(engineLock) {
             primaryScoredCues = scoredCues
             primaryRawCues = scoredCues.map { RawTimedCue(it.startMs, it.endMs, it.text) }
             secondaryRawCues = secondaryCues
-            val refSource = if (primaryRawCues.size >= secondaryCues.size) primaryRawCues else secondaryCues
-            referenceGrid = SubtitleTimelineGrid.fromCues(refSource)
+            referenceGrid = SubtitleTimelineGrid.fromCues(selectReferenceCuesLocked(initialMode))
 
             pcmRingBuffer.clear()
             vad.resetAll()
@@ -183,7 +183,7 @@ class TvSyncEngine(
             phase = TvSyncPhase.SEARCHING,
             playbackTimeMs = 0L,
             userOffsetMs = savedOffset,
-            overlayTrackMode = TvOverlayTrackMode.fromCode(sessionStore.tvOverlayTrackMode.value),
+            overlayTrackMode = initialMode,
             translationTrackLang = sessionStore.tvTranslationLang.value,
             secondaryCueCount = secondaryCues.size,
             statusNote = "Listening to TV audio…",
@@ -201,13 +201,14 @@ class TvSyncEngine(
         scoredCues: List<ScoredCue>,
         secondaryCues: List<RawTimedCue>? = null,
     ) {
+        val currentMode = _state.value.overlayTrackMode
         synchronized(engineLock) {
             primaryScoredCues = scoredCues
             primaryRawCues = scoredCues.map { RawTimedCue(it.startMs, it.endMs, it.text) }
             if (secondaryCues != null) {
                 secondaryRawCues = secondaryCues
             }
-            val refSource = if (primaryRawCues.size >= secondaryRawCues.size) primaryRawCues else secondaryRawCues
+            val refSource = selectReferenceCuesLocked(currentMode)
             if (refSource.isNotEmpty()) {
                 referenceGrid = SubtitleTimelineGrid.fromCues(refSource)
             }
@@ -215,6 +216,13 @@ class TvSyncEngine(
         _state.update {
             it.copy(secondaryCueCount = secondaryCues?.size ?: it.secondaryCueCount)
         }
+    }
+
+    private fun selectReferenceCuesLocked(mode: TvOverlayTrackMode): List<RawTimedCue> {
+        if (mode == TvOverlayTrackMode.TRANSLATION && secondaryRawCues.size >= 30) {
+            return secondaryRawCues
+        }
+        return if (primaryRawCues.size >= secondaryRawCues.size) primaryRawCues else secondaryRawCues
     }
 
     fun stopSync() {
@@ -321,6 +329,12 @@ class TvSyncEngine(
 
     fun setOverlayTrackMode(mode: TvOverlayTrackMode) {
         sessionStore.setTvOverlayTrackMode(mode.code)
+        synchronized(engineLock) {
+            val refSource = selectReferenceCuesLocked(mode)
+            if (refSource.isNotEmpty()) {
+                referenceGrid = SubtitleTimelineGrid.fromCues(refSource)
+            }
+        }
         _state.update { it.copy(overlayTrackMode = mode) }
         if (mode == TvOverlayTrackMode.OFF) {
             overlayClient.forceClear(sessionStore.tvSyncIp.value)
@@ -345,8 +359,9 @@ class TvSyncEngine(
             return
         }
 
+        val currentMode = _state.value.overlayTrackMode
         val cuesSnapshot = synchronized(engineLock) {
-            if (primaryRawCues.isNotEmpty()) primaryRawCues else secondaryRawCues
+            selectReferenceCuesLocked(currentMode)
         }
         if (cuesSnapshot.isEmpty()) return
 

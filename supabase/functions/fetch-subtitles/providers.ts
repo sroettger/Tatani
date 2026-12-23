@@ -383,6 +383,198 @@ const subdl: SubtitleProvider = {
   },
 };
 
+/* ------------------- OpenSubtitles Public Mirror (keyless) ---------------- */
+
+export type PublicOpenSubItem = {
+  id?: string;
+  url?: string;
+  lang?: string;
+  SubEncoding?: string;
+  subtitleFileName?: string;
+  movieReleaseName?: string;
+};
+
+const ISO2_TO_ISO3: Record<string, string[]> = {
+  en: ["eng", "en"],
+  de: ["deu", "ger", "de"],
+  es: ["spa", "es"],
+  fr: ["fra", "fre", "fr"],
+  ja: ["jpn", "ja"],
+  pt: ["por", "pob", "pt"],
+  it: ["ita", "it"],
+};
+
+export function iso2ToOpenSubLangSet(iso2: string): Set<string> {
+  const key = iso2.trim().toLowerCase();
+  return new Set(ISO2_TO_ISO3[key] ?? [key]);
+}
+
+export function rankOpenSubtitlesPublicItems(
+  items: PublicOpenSubItem[],
+  iso2Lang: string,
+): PublicOpenSubItem[] {
+  const allowed = iso2ToOpenSubLangSet(iso2Lang);
+  return items
+    .filter(
+      (item): item is PublicOpenSubItem & { url: string } =>
+        typeof item?.url === "string" &&
+        item.url.startsWith("http") &&
+        typeof item?.lang === "string" &&
+        allowed.has(item.lang.trim().toLowerCase()),
+    )
+    .map((item) => {
+      const name = `${item.subtitleFileName ?? ""} ${item.movieReleaseName ?? ""}`;
+      let score = 0;
+      if ((item.SubEncoding ?? "").toUpperCase() === "UTF-8") score += 15;
+      if (/\b(?:NF|CR|Crunchyroll|WEBRip|WEBDL|WEB-DL|SubsPlease|Erai-raws)\b/i.test(name)) score += 10;
+      if (/\.(?:srt|ass|vtt)\b/i.test(item.subtitleFileName ?? "")) score += 5;
+      // Strongly penalize Signs & Songs / Forced-only tracks so full dialogue tracks always win
+      if (/\b(?:signs|songs|forced|s&s)\b/i.test(name)) score -= 80;
+      return { item, score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.item);
+}
+
+type ImdbTargetLookup = {
+  imdbId: string;
+  isMovie: boolean;
+  seasonEpisodeCandidates: Array<{ season: number; episode: number }>;
+};
+
+function parseTitleSeasonHint(rawTitle: string): { cleanTitle: string; hintedSeason: number | null } {
+  const t = rawTitle.trim();
+  const m1 = /^(.*?)\s+Season\s+(\d+)$/i.exec(t);
+  if (m1) return { cleanTitle: m1[1].trim(), hintedSeason: Number(m1[2]) };
+  const m2 = /^(.*?)\s+(\d+)(?:nd|rd|th)\s+Season$/i.exec(t);
+  if (m2) return { cleanTitle: m2[1].trim(), hintedSeason: Number(m2[2]) };
+  const m3 = /^(.*?)\s+Part\s+(\d+)$/i.exec(t);
+  if (m3) return { cleanTitle: m3[1].trim(), hintedSeason: null };
+  return { cleanTitle: t, hintedSeason: null };
+}
+
+async function resolveImdbLookupForContext(ctx: SubtitleContext): Promise<ImdbTargetLookup | null> {
+  const candidates: Array<{ season: number; episode: number }> = [];
+  const pushPair = (s: number | undefined | null, e: number | undefined | null) => {
+    if (typeof s !== "number" || typeof e !== "number" || s <= 0 || e <= 0) return;
+    if (!candidates.some((p) => p.season === s && p.episode === e)) {
+      candidates.push({ season: s, episode: e });
+    }
+  };
+
+  // 1. Exact AniList / MAL -> IMDb + TVDB season/episode mapping via api.ani.zip
+  if (ctx.anilistId || ctx.malId) {
+    const queryParam = ctx.anilistId ? `anilist_id=${ctx.anilistId}` : `mal_id=${ctx.malId}`;
+    try {
+      const res = await fetch(`https://api.ani.zip/mappings?${queryParam}`, {
+        headers: { "User-Agent": UA, Accept: "application/json" },
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const imdbId = typeof data?.mappings?.imdb_id === "string" ? data.mappings.imdb_id.trim() : "";
+        const mediaType = typeof data?.mappings?.type === "string" ? data.mappings.type.toUpperCase() : "TV";
+        const epEntry = data?.episodes?.[String(ctx.episode)];
+        if (epEntry) {
+          pushPair(Number(epEntry.seasonNumber), Number(epEntry.episodeNumber));
+          pushPair(1, Number(epEntry.absoluteEpisodeNumber));
+        }
+        pushPair(ctx.season, ctx.episode);
+        if (/^tt\d+$/.test(imdbId)) {
+          return {
+            imdbId,
+            isMovie: mediaType === "MOVIE",
+            seasonEpisodeCandidates: candidates,
+          };
+        }
+      }
+    } catch {
+      // Fall through to Cinemeta search
+    }
+  }
+
+  // 2. Fallback: Cinemeta IMDb title catalog search
+  for (const rawTitle of titles(ctx)) {
+    const { cleanTitle, hintedSeason } = parseTitleSeasonHint(rawTitle);
+    if (!cleanTitle) continue;
+    for (const catalogType of ["series", "movie"] as const) {
+      try {
+        const url = `https://v3-cinemeta.strem.io/catalog/${catalogType}/top/search=${encodeURIComponent(cleanTitle)}.json`;
+        const res = await fetch(url, {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) continue;
+        const json = await res.json();
+        const firstMeta = Array.isArray(json?.metas)
+          ? json.metas.find((m: { id?: unknown }) => typeof m?.id === "string" && /^tt\d+$/.test(m.id))
+          : null;
+        if (firstMeta?.id) {
+          if (hintedSeason && ctx.season === 1) {
+            pushPair(hintedSeason, ctx.episode);
+          }
+          pushPair(ctx.season, ctx.episode);
+          return {
+            imdbId: firstMeta.id,
+            isMovie: catalogType === "movie",
+            seasonEpisodeCandidates: candidates,
+          };
+        }
+      } catch {
+        // Continue to next title
+      }
+    }
+  }
+
+  return null;
+}
+
+const openSubtitlesPublic: SubtitleProvider = {
+  name: "opensubtitles-public",
+  langs: "*",
+  async run(ctx) {
+    const lookup = await resolveImdbLookupForContext(ctx);
+    if (!lookup) return null;
+
+    const endpoints = lookup.isMovie
+      ? [{ url: `https://opensubtitles-v3.strem.io/subtitles/movie/${lookup.imdbId}.json`, season: 1, episode: 1 }]
+      : lookup.seasonEpisodeCandidates.map((p) => ({
+          url: `https://opensubtitles-v3.strem.io/subtitles/series/${lookup.imdbId}:${p.season}:${p.episode}.json`,
+          season: p.season,
+          episode: p.episode,
+        }));
+
+    for (const epTarget of endpoints) {
+      try {
+        const res = await fetch(epTarget.url, {
+          headers: { "User-Agent": UA, Accept: "application/json" },
+          signal: AbortSignal.timeout(7_000),
+        });
+        if (!res.ok) continue;
+        const json = await res.json();
+        const rawList: PublicOpenSubItem[] = Array.isArray(json?.subtitles) ? json.subtitles : [];
+        const ranked = rankOpenSubtitlesPublicItems(rawList, ctx.lang);
+        for (const cand of ranked.slice(0, 4)) {
+          if (!cand.url) continue;
+          const file = await fetchSubtitleFile(cand.url, epTarget.season, epTarget.episode, {
+            headers: { "User-Agent": UA },
+          });
+          if (file && file.text.trim().length >= 120) {
+            return {
+              content: file.text,
+              filename: cand.subtitleFileName || file.filename,
+              provider: "opensubtitles-public",
+            };
+          }
+        }
+      } catch {
+        // Try next season/episode candidate
+      }
+    }
+    return null;
+  },
+};
+
 /* ------------------------------- Podnapisi -------------------------------- */
 
 type PodnapisiItem = { download?: string };
@@ -398,7 +590,10 @@ const podnapisi: SubtitleProvider = {
       url.searchParams.set("episodes", String(ctx.episode));
       url.searchParams.set("language", ctx.lang);
       url.searchParams.set("format", "json");
-      const res = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json" } });
+      const res = await fetch(url, {
+        headers: { "User-Agent": UA, Accept: "application/json" },
+        signal: AbortSignal.timeout(6_000),
+      });
       if (!res.ok) throw new Error(`search ${res.status}`);
       let parsed: { data?: PodnapisiItem[] } | null = null;
       try {
@@ -424,6 +619,6 @@ const podnapisi: SubtitleProvider = {
 
 /** Ordered provider chain for a given language. */
 export function providersFor(lang: string): SubtitleProvider[] {
-  const all = [jimaku, kitsunekkoMirror, openSubtitles, subdl, podnapisi];
+  const all = [jimaku, kitsunekkoMirror, openSubtitles, subdl, openSubtitlesPublic, podnapisi];
   return all.filter((p) => p.langs === "*" || p.langs.includes(lang));
 }

@@ -580,11 +580,19 @@ class TataniViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private val inFlightSecondaryFetches = HashSet<String>()
+
     fun ensureEpisodeTimelineLoaded(episodeId: String, onError: (String) -> Unit = {}) {
         if (episodeId.isBlank()) return
         viewModelScope.launch {
             repository.ensureEpisodeCuesLoaded(episodeId)
                 .onFailure { err -> onError(err.message ?: "Couldn't load timed cues for this episode.") }
+        }
+        // Automatically pre-fetch English (or configured translation) subtitles in the background
+        val transLang = sessionStore.tvTranslationLang.value.trim().lowercase().ifEmpty { "en" }
+        val learningLang = session.value?.learningLanguage?.trim()?.lowercase() ?: "ja"
+        if (transLang != learningLang) {
+            fetchSecondaryTvTrackInBackground(episodeId, transLang, silent = true)
         }
     }
 
@@ -618,7 +626,7 @@ class TataniViewModel(application: Application) : AndroidViewModel(application) 
                 observeScoredEpisodeCues(episodeId).first { it.isNotEmpty() }
             }
 
-            val transLang = sessionStore.tvTranslationLang.value
+            val transLang = sessionStore.tvTranslationLang.value.trim().lowercase().ifEmpty { "en" }
             val cachedSecondary = if (currentSecondaryCues.isNotEmpty()) {
                 currentSecondaryCues
             } else {
@@ -635,11 +643,12 @@ class TataniViewModel(application: Application) : AndroidViewModel(application) 
             )
             onStarted()
 
-            val mode = TvOverlayTrackMode.fromCode(sessionStore.tvOverlayTrackMode.value)
-            if ((mode == TvOverlayTrackMode.TRANSLATION || mode == TvOverlayTrackMode.DUAL) &&
-                cachedSecondary.isEmpty()
-            ) {
-                fetchSecondaryTvTrackInBackground(episodeId, transLang)
+            // Always auto-fetch English/translation subtitles if not yet cached
+            val learningLang = session.value?.learningLanguage?.trim()?.lowercase() ?: "ja"
+            if (cachedSecondary.isEmpty() && transLang != learningLang) {
+                val mode = TvOverlayTrackMode.fromCode(sessionStore.tvOverlayTrackMode.value)
+                val needsExplicitFeedback = mode == TvOverlayTrackMode.TRANSLATION || mode == TvOverlayTrackMode.DUAL
+                fetchSecondaryTvTrackInBackground(episodeId, transLang, silent = !needsExplicitFeedback)
             }
         }
     }
@@ -652,28 +661,44 @@ class TataniViewModel(application: Application) : AndroidViewModel(application) 
         _tvTrackNotice.value = null
         tvSyncEngine.setOverlayTrackMode(mode)
         if (mode == TvOverlayTrackMode.TRANSLATION || mode == TvOverlayTrackMode.DUAL) {
-            val transLang = sessionStore.tvTranslationLang.value
+            val transLang = sessionStore.tvTranslationLang.value.trim().lowercase().ifEmpty { "en" }
             viewModelScope.launch {
                 val cached = repository.getCachedTvOverlayTrack(episodeId, transLang)
                 if (cached.isNotEmpty()) {
                     tvSyncEngine.updateLoadedCues(currentScoredCues, cached)
                 } else {
-                    fetchSecondaryTvTrackInBackground(episodeId, transLang)
+                    fetchSecondaryTvTrackInBackground(episodeId, transLang, silent = false)
                 }
             }
         }
     }
 
-    private fun fetchSecondaryTvTrackInBackground(episodeId: String, transLang: String) {
+    private fun fetchSecondaryTvTrackInBackground(
+        episodeId: String,
+        transLang: String,
+        silent: Boolean,
+    ) {
+        val normLang = transLang.trim().lowercase().ifEmpty { "en" }
+        val fetchKey = "$episodeId:$normLang"
         viewModelScope.launch {
-            _tvTrackLoading.value = true
-            val res = repository.loadOrFetchTvOverlayTrack(episodeId, transLang)
-            _tvTrackLoading.value = false
-            res.onSuccess { cues ->
-                _tvTrackNotice.value = "Loaded ${cues.size} ${transLang.uppercase()} cues for TV overlay."
-            }.onFailure { err ->
-                _tvTrackNotice.value =
-                    "Auto-fetch ${transLang.uppercase()} track unavailable (${err.message ?: "not found"}) — falling back to built-in translations or import a .srt/.ass track."
+            if (repository.getCachedTvOverlayTrack(episodeId, normLang).isNotEmpty()) return@launch
+            synchronized(inFlightSecondaryFetches) {
+                if (!inFlightSecondaryFetches.add(fetchKey)) return@launch
+            }
+            try {
+                _tvTrackLoading.value = true
+                val res = repository.loadOrFetchTvOverlayTrack(episodeId, normLang)
+                res.onFailure {
+                    if (!silent) {
+                        _tvTrackNotice.value =
+                            "Couldn't auto-find ${normLang.uppercase()} subtitles — tap \"Load .srt\" to import a file."
+                    }
+                }
+            } finally {
+                synchronized(inFlightSecondaryFetches) {
+                    inFlightSecondaryFetches.remove(fetchKey)
+                    _tvTrackLoading.value = inFlightSecondaryFetches.isNotEmpty()
+                }
             }
         }
     }

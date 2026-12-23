@@ -398,4 +398,19 @@ class TvSyncDspAndProtocolTest {
         val picked = SrsEngine.pickContextualSentence(listOf(plain, minedWithAudio), 0)
         assertEquals(minedWithAudio, picked)
     }
+
+    @Test
+    fun `SubtitleCueParser strips Netflix BiDi directional formatting characters from auto-fetched English SRT tracks`() {
+        val netflixEnglishSrt = """
+            1
+            00:00:01,876 --> 00:00:05,422
+            ${'\u202A'}ORIGINAL STORY BY${'\u202C'}
+            ${'\u202A'}KANEHITO YAMADA / TSUKASA ABE${'\u202C'}
+        """.trimIndent()
+
+        val parsed = app.tatani.android.watch.SubtitleCueParser.parseTimedSubtitleCues(netflixEnglishSrt)
+        assertEquals(1, parsed.size)
+        assertFalse(parsed.first().text.contains('\u202A'))
+        assertTrue(parsed.first().text.contains("ORIGINAL STORY BY"))
+    }
 }

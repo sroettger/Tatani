@@ -47,6 +47,7 @@ object SubtitleCueParser {
         line = RUBY_RP_RE.replace(line, "")
         line = HTML_TAG_RE.replace(line, "")
         line = decodeHtmlEntities(line)
+            .replace(Regex("""[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]"""), "")
         line = INLINE_FURIGANA_RE.replace(line, "$1")
         line = line.replace(Regex("""[ \t]+"""), " ").trim()
         if (line.isEmpty()) return ""
