@@ -1,5 +1,6 @@
 package app.tatani.android.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -37,12 +38,9 @@ import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.School
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -51,8 +49,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -78,11 +74,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.tatani.android.data.local.LibraryEpisodeEntity
 import app.tatani.android.data.local.WordCardEntity
 import app.tatani.android.domain.SrsEngine
 import app.tatani.android.tvsync.TvOverlayTrackMode
@@ -90,7 +87,6 @@ import app.tatani.android.tvsync.TvSyncPhase
 import app.tatani.android.tvsync.TvSyncUiState
 import app.tatani.android.ui.TataniViewModel
 import app.tatani.android.ui.components.HighlightedSentenceText
-import app.tatani.android.ui.components.TvSyncSettingsDialog
 import app.tatani.android.ui.theme.AmberAccent
 import app.tatani.android.ui.theme.CrimsonAgain
 import app.tatani.android.ui.theme.JadeSuccess
@@ -110,10 +106,10 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 
-private enum class EpisodeSubTab {
-    TO_LEARN,
-    KNOWN,
-    DIALOGUE,
+private enum class EpisodeViewMode {
+    STUDY,
+    TV_SUBTITLES,
+    BINGO,
 }
 
 private data class ActiveCueWordSheet(
@@ -161,13 +157,16 @@ fun EpisodeScreen(
     var localImportError by remember { mutableStateOf<String?>(null) }
     var pasteDialogOpen by remember { mutableStateOf(false) }
     var pastedSubtitles by remember { mutableStateOf("") }
-    var activeTab by remember {
-        mutableStateOf(if (isTvSyncForThisEpisode) EpisodeSubTab.DIALOGUE else EpisodeSubTab.TO_LEARN)
+    var showKnownTab by remember { mutableStateOf(false) }
+    var viewMode by remember {
+        mutableStateOf(if (isTvSyncForThisEpisode) EpisodeViewMode.TV_SUBTITLES else EpisodeViewMode.STUDY)
     }
-    var watchBingoMode by remember { mutableStateOf(false) }
-    var tvSettingsOpen by remember { mutableStateOf(false) }
     var activeWordSheet by remember { mutableStateOf<ActiveCueWordSheet?>(null) }
     var lastMinedResult by remember { mutableStateOf<LastMinedResult?>(null) }
+
+    BackHandler(enabled = viewMode != EpisodeViewMode.STUDY) {
+        viewMode = EpisodeViewMode.STUDY
+    }
 
     val importFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -233,14 +232,12 @@ fun EpisodeScreen(
         }
     }
 
-    // Warm local Room timed cues in the background as soon as episode vocabulary exists
     LaunchedEffect(episodeId, episodeWords.isNotEmpty()) {
         if (episodeWords.isNotEmpty()) {
             viewModel.ensureEpisodeTimelineLoaded(episodeId)
         }
     }
 
-    // Keep TvSyncEngine's cue lists live-updated if SRS states or translation tracks change
     LaunchedEffect(isTvSyncForThisEpisode, scoredCues, secondaryTvCues) {
         if (isTvSyncForThisEpisode && (scoredCues.isNotEmpty() || secondaryTvCues.isNotEmpty())) {
             viewModel.tvSyncEngine.updateLoadedCues(scoredCues, secondaryTvCues)
@@ -270,18 +267,38 @@ fun EpisodeScreen(
     }
     val processError = localImportError ?: episodeErrors[episodeId]
 
+    fun openAndStartTvSubtitles() {
+        viewMode = EpisodeViewMode.TV_SUBTITLES
+        if (!isTvSyncForThisEpisode) {
+            viewModel.toggleTvLiveSync(
+                episodeId = episodeId,
+                currentScoredCues = scoredCues,
+                currentSecondaryCues = secondaryTvCues,
+            )
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .systemBarsPadding()
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
+        // Clean Top Bar (No setup gear clutter — TV setup lives in Settings)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClick = { if (watchBingoMode) watchBingoMode = false else onBack() }) {
+            IconButton(
+                onClick = {
+                    if (viewMode != EpisodeViewMode.STUDY) {
+                        viewMode = EpisodeViewMode.STUDY
+                    } else {
+                        onBack()
+                    }
+                }
+            ) {
                 Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
             }
             val epTitleSuffix = epMeta?.let {
@@ -296,17 +313,6 @@ fun EpisodeScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(
-                onClick = { tvSettingsOpen = true },
-                modifier = Modifier.size(36.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Tv,
-                    contentDescription = "Samsung TV Live Sync Settings",
-                    tint = if (isTvSyncForThisEpisode) JadeSuccess else WashiMuted,
-                    modifier = Modifier.size(19.dp),
-                )
-            }
             TextButton(onClick = onGoSprint) {
                 Icon(Icons.Outlined.Bolt, contentDescription = null, tint = VermilionPrimary, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
@@ -398,407 +404,330 @@ fun EpisodeScreen(
                     }
                 }
             }
-        } else if (watchBingoMode) {
-            WatchBingoBoardView(
-                episodeWords = episodeWords,
-                onClose = { watchBingoMode = false },
-                onHapticWin = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) },
-            )
         } else {
-            val knownCount = episodeWords.size - unlearnedWords.size
-            val coveragePct = SrsEngine.computeComprehensionPercent(knownCount, episodeWords.size)
-            val isWatchReady = coveragePct >= SrsEngine.WATCH_READY_COVERAGE_PCT
+            when (viewMode) {
+                EpisodeViewMode.BINGO -> {
+                    WatchBingoBoardView(
+                        episodeWords = episodeWords,
+                        onClose = { viewMode = EpisodeViewMode.STUDY },
+                        onHapticWin = { haptics.performHapticFeedback(HapticFeedbackType.LongPress) },
+                    )
+                }
 
-            if (isTvSyncForThisEpisode) {
-                CompactTvLiveSyncBar(
-                    state = tvSyncState,
-                    hasGeminiKey = tvGeminiKey.isNotBlank(),
-                    trackLoading = tvTrackLoading,
-                    trackNotice = tvTrackNotice,
-                    onNudgeOffset = { deltaMs ->
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        viewModel.tvSyncEngine.nudgeUserOffsetMs(deltaMs)
-                    },
-                    onResetOffset = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        viewModel.tvSyncEngine.resetUserOffsetMs()
-                    },
-                    onResync = {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.tvSyncEngine.resync()
-                    },
-                    onAiSync = {
-                        if (tvGeminiKey.isBlank()) {
-                            tvSettingsOpen = true
-                        } else {
+                EpisodeViewMode.TV_SUBTITLES -> {
+                    TvSubtitlesLiveView(
+                        episodeId = episodeId,
+                        state = tvSyncState,
+                        isActiveForEpisode = isTvSyncForThisEpisode,
+                        hasGeminiKey = tvGeminiKey.isNotBlank(),
+                        trackLoading = tvTrackLoading,
+                        trackNotice = tvTrackNotice,
+                        scoredCues = scoredCues,
+                        secondaryCues = secondaryTvCues,
+                        episodeWords = episodeWords,
+                        onStartSync = ::openAndStartTvSubtitles,
+                        onStopSync = {
+                            viewModel.tvSyncEngine.stopSync()
+                            viewMode = EpisodeViewMode.STUDY
+                        },
+                        onNudgeOffset = { deltaMs ->
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.tvSyncEngine.nudgeUserOffsetMs(deltaMs)
+                        },
+                        onResetOffset = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            viewModel.tvSyncEngine.resetUserOffsetMs()
+                        },
+                        onResync = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            viewModel.tvSyncEngine.resync()
+                        },
+                        onAiSync = {
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             viewModel.tvSyncEngine.triggerAiLockNow()
-                        }
-                    },
-                    onSelectTrackMode = { mode ->
-                        viewModel.selectTvOverlayTrackMode(episodeId, mode, scoredCues)
-                    },
-                    onImportSecondarySubtitle = {
-                        importSecondaryTvSubLauncher.launch("*/*")
-                    },
-                    onOpenSettings = { tvSettingsOpen = true },
-                    onStopSync = { viewModel.tvSyncEngine.stopSync() },
-                )
-                Spacer(Modifier.height(8.dp))
-            } else {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = SumiSurface,
-                    border = BorderStroke(1.dp, if (isWatchReady) JadeSuccess.copy(alpha = 0.5f) else SumiBorder),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = if (isWatchReady) "🎬 Watch-Ready Comprehension" else "Episode Comprehension",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isWatchReady) JadeSuccess else WashiForeground,
-                            )
-                            Text(
-                                text = "$coveragePct% ($knownCount/${episodeWords.size})",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isWatchReady) JadeSuccess else VermilionPrimary,
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = { (coveragePct / 100f).coerceIn(0f, 1f) },
-                            color = if (isWatchReady) JadeSuccess else VermilionPrimary,
-                            trackColor = SumiElevated,
-                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)),
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                val batchSize = unlearnedWords.size.coerceAtMost(SrsEngine.LEARN_BATCH_SIZE)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (batchSize > 0) {
-                        Button(
-                            onClick = { onStartLearn(episodeId) },
-                            colors = ButtonDefaults.buttonColors(containerColor = VermilionPrimary),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(50.dp),
-                        ) {
-                            Icon(Icons.Outlined.School, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Learn $batchSize (${unlearnedWords.size} left)",
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = { watchBingoMode = true },
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, if (isWatchReady) JadeSuccess.copy(alpha = 0.65f) else SumiBorder),
-                        modifier = Modifier
-                            .let { if (batchSize > 0) it else it.fillMaxWidth() }
-                            .height(50.dp),
-                    ) {
-                        Icon(
-                            Icons.Outlined.GridView,
-                            contentDescription = null,
-                            tint = if (isWatchReady) JadeSuccess else AmberAccent,
-                            modifier = Modifier.size(17.dp),
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text("Bingo", fontWeight = FontWeight.SemiBold)
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { onOpenWatchCompanion(episodeId) },
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(
-                            1.2.dp,
-                            if (isWatchReady) JadeSuccess else AmberAccent.copy(alpha = 0.65f),
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp),
-                    ) {
-                        Icon(
-                            Icons.Outlined.Cast,
-                            contentDescription = null,
-                            tint = if (isWatchReady) JadeSuccess else AmberAccent,
-                            modifier = Modifier.size(17.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "Tablet Cast",
-                            fontWeight = FontWeight.SemiBold,
-                            color = WashiForeground,
-                            maxLines = 1,
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            viewModel.toggleTvLiveSync(
-                                episodeId = episodeId,
-                                currentScoredCues = scoredCues,
-                                currentSecondaryCues = secondaryTvCues,
-                                onStarted = { activeTab = EpisodeSubTab.DIALOGUE },
-                            )
                         },
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SumiElevated,
-                            contentColor = WashiForeground,
-                        ),
-                        border = BorderStroke(1.2.dp, VermilionPrimary.copy(alpha = 0.75f)),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp),
-                    ) {
-                        if (tvTrackLoading) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                color = VermilionPrimary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        } else {
-                            Icon(
-                                Icons.Outlined.Tv,
-                                contentDescription = null,
-                                tint = VermilionPrimary,
-                                modifier = Modifier.size(17.dp),
-                            )
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "TV Live Sync",
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
-                }
-
-                if (!tvTrackNotice.isNullOrBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = tvTrackNotice!!,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AmberAccent,
-                    )
-                }
-
-                Spacer(Modifier.height(8.dp))
-            }
-
-            // 3-Tab Switcher: To Learn | Known | Dialogue
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { activeTab = EpisodeSubTab.TO_LEARN },
-                    border = BorderStroke(
-                        1.dp,
-                        if (activeTab == EpisodeSubTab.TO_LEARN) VermilionPrimary else SumiBorder,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        text = "To Learn (${unlearnedWords.size})",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                OutlinedButton(
-                    onClick = { activeTab = EpisodeSubTab.KNOWN },
-                    border = BorderStroke(
-                        1.dp,
-                        if (activeTab == EpisodeSubTab.KNOWN) JadeSuccess else SumiBorder,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        text = "Known ($knownCount)",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                OutlinedButton(
-                    onClick = {
-                        activeTab = EpisodeSubTab.DIALOGUE
-                        if (scoredCues.isEmpty()) {
-                            viewModel.ensureEpisodeTimelineLoaded(episodeId)
-                        }
-                    },
-                    border = BorderStroke(
-                        1.dp,
-                        when {
-                            activeTab == EpisodeSubTab.DIALOGUE && isTvSyncForThisEpisode -> JadeSuccess
-                            activeTab == EpisodeSubTab.DIALOGUE -> VermilionPrimary
-                            else -> SumiBorder
+                        onSelectTrackMode = { mode ->
+                            viewModel.selectTvOverlayTrackMode(episodeId, mode, scoredCues)
                         },
-                    ),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        text = if (scoredCues.isNotEmpty()) "Dialogue (${scoredCues.size})" else "Dialogue",
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            if (activeTab == EpisodeSubTab.DIALOGUE) {
-                EpisodeLiveDialogueList(
-                    episodeId = episodeId,
-                    scoredCues = scoredCues,
-                    secondaryCues = secondaryTvCues,
-                    episodeWords = episodeWords,
-                    isTvSyncActive = isTvSyncForThisEpisode,
-                    activePrimaryCueIndex = if (isTvSyncForThisEpisode) tvSyncState.activePrimaryCueIndex else -1,
-                    onManualLockCue = { cue ->
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        if (isTvSyncForThisEpisode) {
-                            viewModel.tvSyncEngine.manualLockToCueStartMs(cue.startMs)
-                        } else {
-                            viewModel.toggleTvLiveSync(
-                                episodeId = episodeId,
-                                currentScoredCues = scoredCues,
-                                currentSecondaryCues = secondaryTvCues,
-                                onStarted = {
-                                    viewModel.tvSyncEngine.manualLockToCueStartMs(cue.startMs)
-                                },
-                            )
-                        }
-                    },
-                    onTapWordInCue = { card, cue ->
-                        lastMinedResult = null
-                        activeWordSheet = ActiveCueWordSheet(card = card, cue = cue)
-                    },
-                    onImportSubtitleFile = {
-                        importFileLauncher.launch("*/*")
-                    },
-                )
-            } else {
-                val showKnownTab = activeTab == EpisodeSubTab.KNOWN
-                val unlearnedSet = remember(unlearnedWords) { unlearnedWords.mapTo(HashSet()) { it.word } }
-                val displayed = if (!showKnownTab) unlearnedWords else episodeWords.filter { it.word !in unlearnedSet }
-
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    items(displayed, key = { it.word }) { item ->
-                        val hasAudioClip = remember(item.contextsJson) {
-                            viewModel.repository.decodeContexts(item).any { ctx ->
-                                !ctx.audioClipPath.isNullOrBlank() && File(ctx.audioClipPath).exists()
+                        onImportSecondarySubtitle = {
+                            importSecondaryTvSubLauncher.launch("*/*")
+                        },
+                        onJumpTvToCue = { cue ->
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (isTvSyncForThisEpisode) {
+                                viewModel.tvSyncEngine.manualLockToCueStartMs(cue.startMs)
+                            } else {
+                                viewModel.toggleTvLiveSync(
+                                    episodeId = episodeId,
+                                    currentScoredCues = scoredCues,
+                                    currentSecondaryCues = secondaryTvCues,
+                                    onStarted = {
+                                        viewModel.tvSyncEngine.manualLockToCueStartMs(cue.startMs)
+                                    },
+                                )
                             }
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = SumiSurface,
-                            border = BorderStroke(1.dp, SumiBorder),
-                            modifier = Modifier.fillMaxWidth(),
+                        },
+                        onTapWordInCue = { card, cue ->
+                            lastMinedResult = null
+                            activeWordSheet = ActiveCueWordSheet(card = card, cue = cue)
+                        },
+                        onImportEpisodeSubtitleFile = {
+                            importFileLauncher.launch("*/*")
+                        },
+                    )
+                }
+
+                EpisodeViewMode.STUDY -> {
+                    val knownCount = episodeWords.size - unlearnedWords.size
+                    val coveragePct = SrsEngine.computeComprehensionPercent(knownCount, episodeWords.size)
+                    val isWatchReady = coveragePct >= SrsEngine.WATCH_READY_COVERAGE_PCT
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = SumiSurface,
+                        border = BorderStroke(1.dp, if (isWatchReady) JadeSuccess.copy(alpha = 0.5f) else SumiBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Row(
-                                modifier = Modifier.padding(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(item.word, fontWeight = FontWeight.Bold)
-                                        if (!item.reading.isNullOrBlank() && item.reading != item.word) {
-                                            Text(item.reading, style = MaterialTheme.typography.labelMedium, color = WashiMuted)
-                                        }
-                                        if (!item.level.isNullOrBlank()) {
-                                            Surface(shape = RoundedCornerShape(6.dp), color = SumiElevated) {
-                                                Text(
-                                                    item.level.uppercase(),
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                )
-                                            }
-                                        }
-                                        if (hasAudioClip) {
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = JadeSuccess.copy(alpha = 0.16f),
-                                            ) {
-                                                Text(
-                                                    text = "🎬 Clip",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = JadeSuccess,
-                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Text(
-                                        text = item.meaning,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = WashiMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                Text(
+                                    text = if (isWatchReady) "🎬 Watch-Ready Comprehension" else "Episode Comprehension",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isWatchReady) JadeSuccess else WashiForeground,
+                                )
+                                Text(
+                                    text = "$coveragePct% ($knownCount/${episodeWords.size})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isWatchReady) JadeSuccess else VermilionPrimary,
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { (coveragePct / 100f).coerceIn(0f, 1f) },
+                                color = if (isWatchReady) JadeSuccess else VermilionPrimary,
+                                trackColor = SumiElevated,
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp)),
+                            )
+                        }
+                    }
 
-                                if (!showKnownTab) {
-                                    TextButton(onClick = { viewModel.markPriorKnown(item) }) {
-                                        Icon(
-                                            Icons.Outlined.CheckCircleOutline,
-                                            contentDescription = "Mark known",
-                                            tint = JadeSuccess,
-                                            modifier = Modifier.size(18.dp),
+                    Spacer(Modifier.height(10.dp))
+
+                    val batchSize = unlearnedWords.size.coerceAtMost(SrsEngine.LEARN_BATCH_SIZE)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (batchSize > 0) {
+                            Button(
+                                onClick = { onStartLearn(episodeId) },
+                                colors = ButtonDefaults.buttonColors(containerColor = VermilionPrimary),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(52.dp),
+                            ) {
+                                Icon(Icons.Outlined.School, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Learn $batchSize (${unlearnedWords.size} left)",
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+
+                        Button(
+                            onClick = ::openAndStartTvSubtitles,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isTvSyncForThisEpisode) JadeSuccess.copy(alpha = 0.20f) else SumiElevated,
+                                contentColor = if (isTvSyncForThisEpisode) JadeSuccess else WashiForeground,
+                            ),
+                            border = BorderStroke(
+                                1.2.dp,
+                                if (isTvSyncForThisEpisode) JadeSuccess else VermilionPrimary.copy(alpha = 0.65f),
+                            ),
+                            modifier = Modifier
+                                .let { if (batchSize > 0) it.weight(0.9f) else it.fillMaxWidth() }
+                                .height(52.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.Tv,
+                                contentDescription = null,
+                                tint = if (isTvSyncForThisEpisode) JadeSuccess else VermilionPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = if (isTvSyncForThisEpisode) "On TV · Open" else "Show on TV",
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onOpenWatchCompanion(episodeId) },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, SumiBorder),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f).height(40.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.Cast,
+                                contentDescription = null,
+                                tint = WashiMuted,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Tablet Cast", style = MaterialTheme.typography.labelMedium, color = WashiForeground)
+                        }
+
+                        OutlinedButton(
+                            onClick = { viewMode = EpisodeViewMode.BINGO },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, SumiBorder),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f).height(40.dp),
+                        ) {
+                            Icon(
+                                Icons.Outlined.GridView,
+                                contentDescription = null,
+                                tint = WashiMuted,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Watch Bingo", style = MaterialTheme.typography.labelMedium, color = WashiForeground)
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { showKnownTab = false },
+                            border = BorderStroke(1.dp, if (!showKnownTab) VermilionPrimary else SumiBorder),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("To Learn (${unlearnedWords.size})")
+                        }
+                        OutlinedButton(
+                            onClick = { showKnownTab = true },
+                            border = BorderStroke(1.dp, if (showKnownTab) JadeSuccess else SumiBorder),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Known ($knownCount)")
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    val unlearnedSet = remember(unlearnedWords) { unlearnedWords.mapTo(HashSet()) { it.word } }
+                    val displayed = if (!showKnownTab) unlearnedWords else episodeWords.filter { it.word !in unlearnedSet }
+
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        items(displayed, key = { it.word }) { item ->
+                            val hasAudioClip = remember(item.contextsJson) {
+                                viewModel.repository.decodeContexts(item).any { ctx ->
+                                    !ctx.audioClipPath.isNullOrBlank() && File(ctx.audioClipPath).exists()
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = SumiSurface,
+                                border = BorderStroke(1.dp, SumiBorder),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(item.word, fontWeight = FontWeight.Bold)
+                                            if (!item.reading.isNullOrBlank() && item.reading != item.word) {
+                                                Text(item.reading, style = MaterialTheme.typography.labelMedium, color = WashiMuted)
+                                            }
+                                            if (!item.level.isNullOrBlank()) {
+                                                Surface(shape = RoundedCornerShape(6.dp), color = SumiElevated) {
+                                                    Text(
+                                                        item.level.uppercase(),
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                            if (hasAudioClip) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = JadeSuccess.copy(alpha = 0.16f),
+                                                ) {
+                                                    Text(
+                                                        text = "🎬 Clip",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = JadeSuccess,
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = item.meaning,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = WashiMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Known", color = JadeSuccess)
                                     }
-                                } else {
-                                    TextButton(onClick = { viewModel.restudyCard(item) }) {
-                                        Icon(
-                                            Icons.AutoMirrored.Outlined.Undo,
-                                            contentDescription = "Re-study word",
-                                            tint = VermilionPrimary,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Re-study", color = VermilionPrimary)
+
+                                    if (!showKnownTab) {
+                                        TextButton(onClick = { viewModel.markPriorKnown(item) }) {
+                                            Icon(
+                                                Icons.Outlined.CheckCircleOutline,
+                                                contentDescription = "Mark known",
+                                                tint = JadeSuccess,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Known", color = JadeSuccess)
+                                        }
+                                    } else {
+                                        TextButton(onClick = { viewModel.restudyCard(item) }) {
+                                            Icon(
+                                                Icons.AutoMirrored.Outlined.Undo,
+                                                contentDescription = "Re-study word",
+                                                tint = VermilionPrimary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Re-study", color = VermilionPrimary)
+                                        }
                                     }
                                 }
                             }
@@ -871,14 +800,6 @@ fun EpisodeScreen(
         )
     }
 
-    if (tvSettingsOpen) {
-        TvSyncSettingsDialog(
-            sessionStore = viewModel.sessionStore,
-            isSyncCurrentlyActive = isTvSyncForThisEpisode,
-            onDismiss = { tvSettingsOpen = false },
-        )
-    }
-
     if (pasteDialogOpen) {
         AlertDialog(
             onDismissRequest = { pasteDialogOpen = false },
@@ -926,547 +847,468 @@ fun EpisodeScreen(
     }
 }
 
+/**
+ * Clean, distraction-free TV Subtitles controller + auto-scrolling live script:
+ * - Simple status header + 1-tap `Japanese | Smart | English | Both` pill bar + `−0.5s / +0.5s` nudge.
+ * - Clean, readable script where tapping any line jumps the TV straight to that timestamp, and
+ *   tappable vocabulary pills appear ONLY on the currently active/selected line!
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CompactTvLiveSyncBar(
+private fun TvSubtitlesLiveView(
+    episodeId: String,
     state: TvSyncUiState,
+    isActiveForEpisode: Boolean,
     hasGeminiKey: Boolean,
     trackLoading: Boolean,
     trackNotice: String?,
+    scoredCues: List<ScoredCue>,
+    secondaryCues: List<RawTimedCue>,
+    episodeWords: List<WordCardEntity>,
+    onStartSync: () -> Unit,
+    onStopSync: () -> Unit,
     onNudgeOffset: (Long) -> Unit,
     onResetOffset: () -> Unit,
     onResync: () -> Unit,
     onAiSync: () -> Unit,
     onSelectTrackMode: (TvOverlayTrackMode) -> Unit,
     onImportSecondarySubtitle: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onStopSync: () -> Unit,
-) {
-    var trackMenuExpanded by remember { mutableStateOf(false) }
-
-    val (badgeText, badgeColor) = when (state.phase) {
-        TvSyncPhase.LOCKED -> "LOCKED" to JadeSuccess
-        TvSyncPhase.SEARCHING -> "SEARCHING" to AmberAccent
-        TvSyncPhase.PAUSED -> "PAUSED" to WashiMuted
-        TvSyncPhase.ERROR -> "ERROR" to CrimsonAgain
-        TvSyncPhase.IDLE -> "IDLE" to WashiMuted
-    }
-
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = SumiSurface,
-        border = BorderStroke(1.2.dp, badgeColor.copy(alpha = 0.65f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // Row 1: State Badge + Live Audio/VAD Level Meter + Timestamp + Settings & Stop
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = badgeColor.copy(alpha = 0.18f),
-                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.55f)),
-                    ) {
-                        Text(
-                            text = badgeText,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = badgeColor,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-
-                    // Live Audio / Speech Probability Meter
-                    val rmsNorm = (state.rawRms / 1800f).coerceIn(0f, 1f)
-                    val vadNorm = state.speechProb.coerceIn(0f, 1f)
-                    Box(
-                        modifier = Modifier
-                            .width(56.dp)
-                            .height(8.dp)
-                            .clip(CircleShape)
-                            .background(SumiElevated),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(rmsNorm.coerceAtLeast(vadNorm * 0.85f))
-                                .background(
-                                    if (vadNorm >= 0.35f) JadeSuccess else AmberAccent.copy(alpha = 0.65f)
-                                ),
-                        )
-                    }
-
-                    val offsetLabel = if (state.userOffsetMs == 0L) {
-                        ""
-                    } else {
-                        val sign = if (state.userOffsetMs > 0) "+" else ""
-                        String.format(Locale.US, " (%s%.2fs)", sign, state.userOffsetMs / 1000.0)
-                    }
-                    Surface(
-                        onClick = onResetOffset,
-                        shape = RoundedCornerShape(6.dp),
-                        color = SumiElevated.copy(alpha = 0.6f),
-                    ) {
-                        Text(
-                            text = formatCueTimestamp(state.effectiveDisplayMs) + offsetLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = WashiForeground,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            Icons.Outlined.Settings,
-                            contentDescription = "TV Sync Settings",
-                            tint = WashiMuted,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    IconButton(onClick = onStopSync, modifier = Modifier.size(30.dp)) {
-                        Icon(
-                            Icons.Outlined.Stop,
-                            contentDescription = "Stop TV Sync",
-                            tint = CrimsonAgain,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                }
-            }
-
-            // Row 2: ±0.25s / ±1s Nudge Buttons + Re-Sync + Optional AI Sync
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                NudgePill(label = "−1s", onClick = { onNudgeOffset(-1000L) })
-                NudgePill(label = "−.25", onClick = { onNudgeOffset(-250L) })
-                NudgePill(label = "+.25", onClick = { onNudgeOffset(250L) })
-                NudgePill(label = "+1s", onClick = { onNudgeOffset(1000L) })
-
-                Spacer(Modifier.weight(1f))
-
-                Surface(
-                    onClick = onResync,
-                    shape = RoundedCornerShape(8.dp),
-                    color = SumiElevated,
-                    border = BorderStroke(1.dp, SumiBorder),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(13.dp))
-                        Text("Re-Sync", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-
-                Surface(
-                    onClick = onAiSync,
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (hasGeminiKey) VermilionPrimary.copy(alpha = 0.18f) else SumiElevated,
-                    border = BorderStroke(
-                        1.dp,
-                        if (hasGeminiKey) VermilionPrimary.copy(alpha = 0.6f) else SumiBorder,
-                    ),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (state.aiLockBusy) {
-                            CircularProgressIndicator(
-                                strokeWidth = 1.6.dp,
-                                color = VermilionPrimary,
-                                modifier = Modifier.size(12.dp),
-                            )
-                        } else {
-                            Icon(
-                                Icons.Outlined.AutoAwesome,
-                                contentDescription = null,
-                                tint = if (hasGeminiKey) VermilionPrimary else WashiMuted,
-                                modifier = Modifier.size(13.dp),
-                            )
-                        }
-                        Text(
-                            text = "AI Sync",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (hasGeminiKey) WashiForeground else WashiMuted,
-                        )
-                    }
-                }
-            }
-
-            // Row 3: TV Overlay Track Selector + Secondary Track Import
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box {
-                    Surface(
-                        onClick = { trackMenuExpanded = true },
-                        shape = RoundedCornerShape(8.dp),
-                        color = SumiElevated,
-                        border = BorderStroke(1.dp, SumiBorder),
-                    ) {
-                        val modeLabel = when (state.overlayTrackMode) {
-                            TvOverlayTrackMode.TRANSLATION ->
-                                "TV: ${state.translationTrackLang.uppercase()} Translation ▾"
-                            TvOverlayTrackMode.DUAL ->
-                                "TV: Dual (JP + ${state.translationTrackLang.uppercase()}) ▾"
-                            else -> "${state.overlayTrackMode.shortLabel} ▾"
-                        }
-                        Text(
-                            text = modeLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                        )
-                    }
-
-                    DropdownMenu(
-                        expanded = trackMenuExpanded,
-                        onDismissRequest = { trackMenuExpanded = false },
-                    ) {
-                        for (mode in TvOverlayTrackMode.entries) {
-                            val title = when (mode) {
-                                TvOverlayTrackMode.TRANSLATION ->
-                                    "TV: ${state.translationTrackLang.uppercase()} Translation (JP on phone)"
-                                TvOverlayTrackMode.DUAL ->
-                                    "TV: Dual (JP + ${state.translationTrackLang.uppercase()})"
-                                else -> mode.shortLabel
-                            }
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = title,
-                                        fontWeight = if (mode == state.overlayTrackMode) FontWeight.Bold else FontWeight.Normal,
-                                    )
-                                },
-                                onClick = {
-                                    trackMenuExpanded = false
-                                    onSelectTrackMode(mode)
-                                },
-                            )
-                        }
-                    }
-                }
-
-                if (state.overlayTrackMode == TvOverlayTrackMode.TRANSLATION ||
-                    state.overlayTrackMode == TvOverlayTrackMode.DUAL
-                ) {
-                    Surface(
-                        onClick = onImportSecondarySubtitle,
-                        shape = RoundedCornerShape(8.dp),
-                        color = SumiElevated,
-                        border = BorderStroke(1.dp, SumiBorder),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            if (trackLoading) {
-                                CircularProgressIndicator(strokeWidth = 1.6.dp, modifier = Modifier.size(12.dp))
-                            } else {
-                                Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(13.dp))
-                            }
-                            Text(
-                                text = if (state.secondaryCueCount > 0) {
-                                    "${state.translationTrackLang.uppercase()} (${state.secondaryCueCount})"
-                                } else {
-                                    "Import ${state.translationTrackLang.uppercase()} .srt"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
-                    }
-                } else {
-                    val detail = state.errorMessage ?: state.statusNote
-                    if (!detail.isNullOrBlank()) {
-                        Text(
-                            text = detail,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (state.errorMessage != null) CrimsonAgain else WashiMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(start = 8.dp),
-                        )
-                    }
-                }
-            }
-
-            val extraStatus = state.errorMessage ?: trackNotice ?: state.statusNote?.takeIf {
-                state.overlayTrackMode == TvOverlayTrackMode.TRANSLATION ||
-                    state.overlayTrackMode == TvOverlayTrackMode.DUAL
-            }
-            if (!extraStatus.isNullOrBlank()) {
-                Text(
-                    text = extraStatus,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (state.errorMessage != null) CrimsonAgain else WashiMuted,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun NudgePill(
-    label: String,
-    onClick: () -> Unit,
-) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(8.dp),
-        color = SumiElevated,
-        border = BorderStroke(1.dp, SumiBorder),
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
-        )
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun EpisodeLiveDialogueList(
-    episodeId: String,
-    scoredCues: List<ScoredCue>,
-    secondaryCues: List<RawTimedCue>,
-    episodeWords: List<WordCardEntity>,
-    isTvSyncActive: Boolean,
-    activePrimaryCueIndex: Int,
-    onManualLockCue: (ScoredCue) -> Unit,
+    onJumpTvToCue: (ScoredCue) -> Unit,
     onTapWordInCue: (WordCardEntity, ScoredCue) -> Unit,
-    onImportSubtitleFile: () -> Unit,
+    onImportEpisodeSubtitleFile: () -> Unit,
 ) {
     val listState = rememberLazyListState()
+    var manuallySelectedCueIndex by remember { mutableIntStateOf(-1) }
 
-    LaunchedEffect(activePrimaryCueIndex, isTvSyncActive) {
-        if (isTvSyncActive && activePrimaryCueIndex in scoredCues.indices) {
-            val targetScroll = (activePrimaryCueIndex - 1).coerceAtLeast(0)
+    val activeIdx = if (isActiveForEpisode) state.activePrimaryCueIndex else -1
+    val inspectedIdx = if (activeIdx >= 0) activeIdx else manuallySelectedCueIndex
+
+    LaunchedEffect(activeIdx, isActiveForEpisode) {
+        if (isActiveForEpisode && activeIdx in scoredCues.indices) {
+            manuallySelectedCueIndex = activeIdx
+            val targetScroll = (activeIdx - 2).coerceAtLeast(0)
             listState.animateScrollToItem(targetScroll)
         }
     }
 
-    if (scoredCues.isEmpty()) {
+    val (dotColor, statusHeadline) = when {
+        !isActiveForEpisode -> WashiMuted to "TV Subtitles Off"
+        state.phase == TvSyncPhase.LOCKED -> JadeSuccess to "Showing on TV · ${formatCueTimestamp(state.effectiveDisplayMs)}"
+        state.phase == TvSyncPhase.PAUSED -> WashiMuted to "TV Paused · ${formatCueTimestamp(state.effectiveDisplayMs)}"
+        state.phase == TvSyncPhase.ERROR -> CrimsonAgain to "Can't reach TV (check Settings)"
+        else -> AmberAccent to "Listening to TV… (or tap a line below)"
+    }
+
+    val transLabel = when (state.translationTrackLang.lowercase(Locale.US)) {
+        "de" -> "German"
+        "es" -> "Spanish"
+        "fr" -> "French"
+        else -> "English"
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // Clean Top Player Card
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(18.dp),
             color = SumiSurface,
-            border = BorderStroke(1.dp, SumiBorder),
+            border = BorderStroke(1.dp, dotColor.copy(alpha = 0.50f)),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
-                modifier = Modifier.padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "Loading timed subtitle dialogue…",
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                Text(
-                    text = "If this episode was processed without timestamps, import a timed .srt / .ass file to unlock live TV overlay sync and dialogue word mining.",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = WashiMuted,
-                    textAlign = TextAlign.Center,
-                )
-                OutlinedButton(
-                    onClick = onImportSubtitleFile,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, SumiBorder),
-                ) {
-                    Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Import Timed .srt / .ass")
-                }
-            }
-        }
-        return
-    }
-
-    LazyColumn(
-        state = listState,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.fillMaxSize(),
-    ) {
-        itemsIndexed(scoredCues, key = { idx, c -> "${episodeId}_${idx}_${c.startMs}" }) { index, cue ->
-            val isActive = isTvSyncActive && index == activePrimaryCueIndex
-            val secondaryMatch = remember(secondaryCues, cue.startMs, cue.endMs) {
-                val mid = (cue.startMs + cue.endMs) / 2L
-                secondaryCues.firstOrNull { mid in it.startMs..it.endMs }
-            }
-            val displayTranslation = secondaryMatch?.text?.takeIf { it.isNotBlank() }
-                ?: cue.translationEn.takeIf { it.isNotBlank() }
-
-            val distinctCueCards = remember(cue.tokens, cue.text, episodeWords) {
-                if (cue.tokens.isNotEmpty()) {
-                    cue.tokens
-                        .distinctBy { it.word }
-                        .map { it.card to it.familiarity }
-                } else {
-                    episodeWords
-                        .filter { it.word.isNotBlank() && cue.text.contains(it.word) }
-                        .take(8)
-                        .map { card ->
-                            val fam = when {
-                                card.knownSource == "prior" || card.srsLevel >= 3 -> WordFamiliarity.MATURE
-                                card.knownSource == "learned" || card.state == "learning" -> WordFamiliarity.FRAGILE
-                                else -> WordFamiliarity.UNKNOWN
-                            }
-                            card to fam
-                        }
-                }
-            }
-
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (isActive) JadeSuccess.copy(alpha = 0.10f) else SumiSurface,
-                border = BorderStroke(
-                    width = if (isActive) 1.6.dp else 1.dp,
-                    color = if (isActive) JadeSuccess else SumiBorder,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                // Row 1: Calm Status + Audio Pulse + Stop
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
                     ) {
-                        Surface(
-                            onClick = { onManualLockCue(cue) },
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (isActive) JadeSuccess.copy(alpha = 0.22f) else SumiElevated,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isActive) JadeSuccess else SumiBorder,
-                            ),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(dotColor),
+                        )
+                        Text(
+                            text = statusHeadline,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = WashiForeground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isActiveForEpisode && state.phase != TvSyncPhase.PAUSED && state.phase != TvSyncPhase.ERROR) {
+                            val level = (state.rawRms / 1800f).coerceIn(0.08f, 1f)
+                            Box(
+                                modifier = Modifier
+                                    .width(34.dp)
+                                    .height(5.dp)
+                                    .clip(CircleShape)
+                                    .background(SumiElevated),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.MyLocation,
-                                    contentDescription = "Lock TV to this line",
-                                    tint = if (isActive) JadeSuccess else AmberAccent,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                                Text(
-                                    text = if (isActive) {
-                                        "${formatCueTimestamp(cue.startMs)} · Live on TV"
-                                    } else {
-                                        "${formatCueTimestamp(cue.startMs)} · Lock TV"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (isActive) JadeSuccess else WashiForeground,
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(level)
+                                        .background(if (state.speechProb >= 0.35f) JadeSuccess else AmberAccent),
                                 )
                             }
                         }
+                    }
 
-                        if (cue.unknownCount > 0 || cue.fragileCount > 0) {
+                    if (isActiveForEpisode) {
+                        Surface(
+                            onClick = onStopSync,
+                            shape = RoundedCornerShape(10.dp),
+                            color = CrimsonAgain.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, CrimsonAgain.copy(alpha = 0.45f)),
+                        ) {
                             Text(
-                                text = buildString {
-                                    if (cue.unknownCount > 0) append("${cue.unknownCount} new")
-                                    if (cue.unknownCount > 0 && cue.fragileCount > 0) append(" · ")
-                                    if (cue.fragileCount > 0) append("${cue.fragileCount} learning")
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (cue.unknownCount > 0) VermilionPrimary else AmberAccent,
+                                text = "Stop",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = CrimsonAgain,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
+                    } else {
+                        Button(
+                            onClick = onStartSync,
+                            colors = ButtonDefaults.buttonColors(containerColor = VermilionPrimary),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text("Start", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                // Row 2: Simple 4-Pill Track Choice (What appears on the TV)
+                val trackPills = listOf(
+                    TvOverlayTrackMode.PRIMARY to "Japanese",
+                    TvOverlayTrackMode.PRIMARY_AUTO_HIDE to "Smart",
+                    TvOverlayTrackMode.TRANSLATION to transLabel,
+                    TvOverlayTrackMode.DUAL to "Both",
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for ((mode, label) in trackPills) {
+                        val selected = state.overlayTrackMode == mode
+                        Surface(
+                            onClick = { onSelectTrackMode(mode) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) VermilionPrimary.copy(alpha = 0.22f) else SumiElevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) VermilionPrimary else SumiBorder,
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) WashiForeground else WashiMuted,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
                             )
                         }
                     }
+                }
 
-                    Text(
-                        text = cue.text,
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                        color = WashiForeground,
-                    )
-
-                    if (!displayTranslation.isNullOrBlank()) {
-                        Text(
-                            text = displayTranslation,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = WashiMuted,
-                        )
+                // Row 3: Minimal Timing Nudge (−0.5s / +0.5s) + Re-sync / Optional AI Match
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SimpleActionPill(label = "−0.5s", onClick = { onNudgeOffset(-500L) })
+                        if (state.userOffsetMs != 0L) {
+                            val sign = if (state.userOffsetMs > 0) "+" else ""
+                            SimpleActionPill(
+                                label = String.format(Locale.US, "%s%.1fs", sign, state.userOffsetMs / 1000.0),
+                                highlight = true,
+                                onClick = onResetOffset,
+                            )
+                        }
+                        SimpleActionPill(label = "+0.5s", onClick = { onNudgeOffset(500L) })
                     }
 
-                    if (distinctCueCards.isNotEmpty()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if ((state.overlayTrackMode == TvOverlayTrackMode.TRANSLATION ||
+                                state.overlayTrackMode == TvOverlayTrackMode.DUAL) &&
+                            state.secondaryCueCount == 0
+                        ) {
+                            SimpleActionPill(
+                                label = if (trackLoading) "Loading…" else "Load .srt",
+                                onClick = onImportSecondarySubtitle,
+                            )
+                        }
+
+                        if (hasGeminiKey && isActiveForEpisode && state.phase == TvSyncPhase.SEARCHING) {
+                            Surface(
+                                onClick = onAiSync,
+                                shape = RoundedCornerShape(8.dp),
+                                color = VermilionPrimary.copy(alpha = 0.18f),
+                                border = BorderStroke(1.dp, VermilionPrimary.copy(alpha = 0.55f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    if (state.aiLockBusy) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 1.6.dp,
+                                            color = VermilionPrimary,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Outlined.AutoAwesome,
+                                            contentDescription = null,
+                                            tint = VermilionPrimary,
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = "Match Now",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+                        }
+
+                        SimpleActionPill(label = "Re-sync", onClick = onResync)
+                    }
+                }
+
+                val importantNotice = state.errorMessage ?: trackNotice
+                if (!importantNotice.isNullOrBlank()) {
+                    Text(
+                        text = importantNotice,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.errorMessage != null) CrimsonAgain else WashiMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // Clean Live Script List
+        if (scoredCues.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = SumiSurface,
+                border = BorderStroke(1.dp, SumiBorder),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Loading subtitle timeline…",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = "Import a timed .srt or .ass file if this episode has no timestamps yet.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = WashiMuted,
+                        textAlign = TextAlign.Center,
+                    )
+                    OutlinedButton(
+                        onClick = onImportEpisodeSubtitleFile,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SumiBorder),
+                    ) {
+                        Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import .srt / .ass")
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                itemsIndexed(scoredCues, key = { idx, c -> "${episodeId}_${idx}_${c.startMs}" }) { index, cue ->
+                    val isLiveLine = isActiveForEpisode && index == activeIdx
+                    val isExpandedForWords = isLiveLine || index == inspectedIdx
+
+                    val secondaryMatch = remember(secondaryCues, cue.startMs, cue.endMs) {
+                        val mid = (cue.startMs + cue.endMs) / 2L
+                        secondaryCues.firstOrNull { mid in it.startMs..it.endMs }
+                    }
+                    val displayTranslation = secondaryMatch?.text?.takeIf { it.isNotBlank() }
+                        ?: cue.translationEn.takeIf { it.isNotBlank() }
+
+                    // Subtle inline color tinting for unknown/learning words — zero box clutter!
+                    val styledDialogue = remember(cue.text, cue.tokens) {
+                        buildAnnotatedString {
+                            append(cue.text)
+                            for (tok in cue.tokens) {
+                                val start = tok.startOffset.coerceIn(0, cue.text.length)
+                                val end = (tok.startOffset + tok.length).coerceIn(start, cue.text.length)
+                                if (end > start) {
+                                    when (tok.familiarity) {
+                                        WordFamiliarity.UNKNOWN -> addStyle(
+                                            SpanStyle(color = VermilionPrimary, fontWeight = FontWeight.SemiBold),
+                                            start,
+                                            end,
+                                        )
+                                        WordFamiliarity.FRAGILE -> addStyle(
+                                            SpanStyle(color = AmberAccent),
+                                            start,
+                                            end,
+                                        )
+                                        WordFamiliarity.MATURE -> Unit
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = {
+                            manuallySelectedCueIndex = index
+                            onJumpTvToCue(cue)
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isLiveLine) JadeSuccess.copy(alpha = 0.10f) else SumiSurface.copy(alpha = 0.72f),
+                        border = BorderStroke(
+                            width = if (isLiveLine) 1.5.dp else 0.8.dp,
+                            color = if (isLiveLine) JadeSuccess else SumiBorder.copy(alpha = 0.65f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            for ((card, fam) in distinctCueCards) {
-                                val chipBorder = when (fam) {
-                                    WordFamiliarity.UNKNOWN -> VermilionPrimary.copy(alpha = 0.75f)
-                                    WordFamiliarity.FRAGILE -> AmberAccent.copy(alpha = 0.7f)
-                                    WordFamiliarity.MATURE -> SumiBorder
-                                }
-                                val chipBg = when (fam) {
-                                    WordFamiliarity.UNKNOWN -> VermilionPrimary.copy(alpha = 0.14f)
-                                    WordFamiliarity.FRAGILE -> AmberAccent.copy(alpha = 0.12f)
-                                    WordFamiliarity.MATURE -> SumiElevated
-                                }
-                                Surface(
-                                    onClick = { onTapWordInCue(card, cue) },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = chipBg,
-                                    border = BorderStroke(1.dp, chipBorder),
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Text(
+                                    text = if (isLiveLine) "▶ ${formatCueTimestamp(cue.startMs)}" else formatCueTimestamp(cue.startMs),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isLiveLine) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isLiveLine) JadeSuccess else WashiMuted,
+                                    modifier = Modifier.padding(top = 3.dp),
+                                )
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
+                                    Text(
+                                        text = styledDialogue,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = if (isLiveLine) FontWeight.Medium else FontWeight.Normal,
+                                        color = WashiForeground,
+                                    )
+                                    if (!displayTranslation.isNullOrBlank()) {
                                         Text(
-                                            text = card.word,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
+                                            text = displayTranslation,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = WashiMuted,
                                         )
-                                        if (fam != WordFamiliarity.MATURE &&
-                                            !card.reading.isNullOrBlank() &&
-                                            card.reading != card.word
-                                        ) {
-                                            Text(
-                                                text = card.reading,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = WashiMuted,
-                                            )
+                                    }
+                                }
+                            }
+
+                            // Tappable vocabulary pills ONLY on the active / tapped line
+                            if (isExpandedForWords) {
+                                val lineCards = remember(cue.tokens, cue.text, episodeWords) {
+                                    if (cue.tokens.isNotEmpty()) {
+                                        cue.tokens
+                                            .distinctBy { it.word }
+                                            .sortedBy {
+                                                when (it.familiarity) {
+                                                    WordFamiliarity.UNKNOWN -> 0
+                                                    WordFamiliarity.FRAGILE -> 1
+                                                    WordFamiliarity.MATURE -> 2
+                                                }
+                                            }
+                                            .map { it.card to it.familiarity }
+                                    } else {
+                                        episodeWords
+                                            .filter { it.word.isNotBlank() && cue.text.contains(it.word) }
+                                            .take(6)
+                                            .map { card ->
+                                                val fam = when {
+                                                    card.knownSource == "prior" || card.srsLevel >= 3 -> WordFamiliarity.MATURE
+                                                    card.knownSource == "learned" || card.state == "learning" -> WordFamiliarity.FRAGILE
+                                                    else -> WordFamiliarity.UNKNOWN
+                                                }
+                                                card to fam
+                                            }
+                                    }
+                                }
+
+                                if (lineCards.isNotEmpty()) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.padding(top = 2.dp),
+                                    ) {
+                                        for ((card, fam) in lineCards) {
+                                            val borderCol = when (fam) {
+                                                WordFamiliarity.UNKNOWN -> VermilionPrimary.copy(alpha = 0.7f)
+                                                WordFamiliarity.FRAGILE -> AmberAccent.copy(alpha = 0.65f)
+                                                WordFamiliarity.MATURE -> SumiBorder
+                                            }
+                                            Surface(
+                                                onClick = { onTapWordInCue(card, cue) },
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = SumiElevated,
+                                                border = BorderStroke(1.dp, borderCol),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    Text(
+                                                        text = card.word,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                    if (!card.reading.isNullOrBlank() && card.reading != card.word) {
+                                                        Text(
+                                                            text = card.reading,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = WashiMuted,
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1476,6 +1318,28 @@ private fun EpisodeLiveDialogueList(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SimpleActionPill(
+    label: String,
+    highlight: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(8.dp),
+        color = if (highlight) AmberAccent.copy(alpha = 0.16f) else SumiElevated,
+        border = BorderStroke(1.dp, if (highlight) AmberAccent.copy(alpha = 0.55f) else SumiBorder),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = if (highlight) AmberAccent else WashiForeground,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+        )
     }
 }
 
@@ -1594,9 +1458,9 @@ private fun LiveCueWordMiningDialog(
                         ) {
                             Text(
                                 text = if (!lastMinedResult.savedAudioPath.isNullOrBlank()) {
-                                    "✓ Queued in Tatani SRS with live TV audio clip!"
+                                    "✓ Saved to SRS with TV audio clip!"
                                 } else {
-                                    "✓ Queued in Tatani SRS for 4h consolidation!"
+                                    "✓ Saved to SRS!"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = JadeSuccess,
@@ -1618,7 +1482,7 @@ private fun LiveCueWordMiningDialog(
                                             modifier = Modifier.size(16.dp),
                                         )
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Preview TV Clip", style = MaterialTheme.typography.labelMedium, color = JadeSuccess)
+                                        Text("Play Clip", style = MaterialTheme.typography.labelMedium, color = JadeSuccess)
                                     }
                                 }
                                 TextButton(onClick = { onUndoMine(lastMinedResult) }) {
@@ -1637,7 +1501,7 @@ private fun LiveCueWordMiningDialog(
                         ) {
                             Icon(Icons.Outlined.GraphicEq, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Mine Word + Save TV Audio Clip", fontWeight = FontWeight.SemiBold)
+                            Text("Save Word + TV Audio", fontWeight = FontWeight.SemiBold)
                         }
                     }
 
@@ -1651,11 +1515,7 @@ private fun LiveCueWordMiningDialog(
                         modifier = Modifier.fillMaxWidth().height(44.dp),
                     ) {
                         Text(
-                            text = if (canAttachLiveTvAudio) {
-                                "Mine Word (Text Only)"
-                            } else {
-                                "Mine / Re-queue in Tatani SRS"
-                            },
+                            text = if (canAttachLiveTvAudio) "Save Word Only" else "Save to SRS",
                             fontWeight = FontWeight.SemiBold,
                             color = WashiForeground,
                         )

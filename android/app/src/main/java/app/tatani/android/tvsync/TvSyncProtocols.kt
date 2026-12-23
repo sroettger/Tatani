@@ -312,6 +312,7 @@ class TvOverlayUdpClient {
     private var socket: DatagramSocket? = null
     private var cachedAddr: Pair<String, InetAddress>? = null
     private var lastSent: OverlayKey? = null
+    private var lastSentAtMs: Long = 0L
 
     private fun ensureSocketLocked(): DatagramSocket {
         val existing = socket
@@ -337,6 +338,7 @@ class TvOverlayUdpClient {
         val cleanIp = tvIp.trim()
         if (cleanIp.isEmpty()) return false
         val cleanText = text?.trim().orEmpty()
+        val nowMs = System.currentTimeMillis()
 
         synchronized(lock) {
             val nextKey = OverlayKey(
@@ -346,7 +348,8 @@ class TvOverlayUdpClient {
                 bgAlpha = bgAlpha.coerceIn(0, 235),
                 text = cleanText,
             )
-            if (lastSent == nextKey) return false
+            val shouldReassertActiveText = cleanText.isNotEmpty() && (nowMs - lastSentAtMs) >= 2_500L
+            if (lastSent == nextKey && !shouldReassertActiveText) return false
 
             return runCatching {
                 val sock = ensureSocketLocked()
@@ -363,6 +366,7 @@ class TvOverlayUdpClient {
                 }
                 sock.send(DatagramPacket(payload, payload.size, addr, TvSyncProtocols.OVERLAY_PORT))
                 lastSent = nextKey
+                lastSentAtMs = nowMs
                 true
             }.getOrDefault(false)
         }

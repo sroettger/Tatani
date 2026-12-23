@@ -186,7 +186,7 @@ class TvSyncEngine(
             overlayTrackMode = TvOverlayTrackMode.fromCode(sessionStore.tvOverlayTrackMode.value),
             translationTrackLang = sessionStore.tvTranslationLang.value,
             secondaryCueCount = secondaryCues.size,
-            statusNote = "Listening to $tvIp:${TvSyncProtocols.AUDIO_PORT}…",
+            statusNote = "Listening to TV audio…",
         )
 
         if (startForegroundService) {
@@ -327,8 +327,12 @@ class TvSyncEngine(
         }
     }
 
+    suspend fun fetchAvailableGeminiModels(apiKey: String): Result<List<GeminiModelOption>> =
+        geminiLockClient.fetchAvailableModels(apiKey)
+
     /**
-     * Triggers the optional `gemini-2.5-flash` 10-second WAV cross-language lock immediately.
+     * Triggers the optional 10-second WAV cross-language AI lock immediately using the selected
+     * (or auto-discovered) Gemini model.
      */
     fun triggerAiLockNow() {
         val apiKey = sessionStore.tvGeminiApiKey.value
@@ -337,7 +341,7 @@ class TvSyncEngine(
 
         val clipPair = pcmRingBuffer.extractRecentSeconds(10.0)
         if (clipPair == null || clipPair.first.size < clipPair.second * 3) {
-            _state.update { it.copy(statusNote = "Need at least 3s of TV audio before AI Sync.") }
+            _state.update { it.copy(statusNote = "Listening for a few seconds of TV dialogue…") }
             return
         }
 
@@ -350,14 +354,19 @@ class TvSyncEngine(
         val (samples, sr) = clipPair
         val clipSec = samples.size.toDouble() / sr.toDouble()
         val wavBytes = TvSyncProtocols.encodeMono16BitWav(samples, sr, fadeEdgeMs = 5)
+        val selectedModel = sessionStore.tvGeminiModel.value
 
-        _state.update { it.copy(aiLockBusy = true, statusNote = "✦ AI Sync matching 10s TV audio…") }
+        _state.update { it.copy(aiLockBusy = true, statusNote = "Matching TV dialogue…") }
         aiLockJob = scope.launch {
             val result = geminiLockClient.matchAudioClipToTimeline(
                 apiKey = apiKey,
+                modelId = selectedModel,
                 wavBytes = wavBytes,
                 cues = cuesSnapshot,
                 clipDurationSec = clipSec,
+                onResolvedModel = { resolvedId ->
+                    sessionStore.setTvGeminiModel(resolvedId)
+                },
             )
             result.onSuccess { match ->
                 if (!_state.value.active) return@onSuccess
@@ -379,7 +388,7 @@ class TvSyncEngine(
                             aiLockBusy = false,
                             phase = if (it.phase == TvSyncPhase.PAUSED) TvSyncPhase.PAUSED else TvSyncPhase.LOCKED,
                             playbackTimeMs = snappedMs,
-                            statusNote = "✦ AI Locked (${(match.confidence * 100).toInt()}% conf)",
+                            statusNote = "Synced to TV",
                             errorMessage = null,
                         )
                     }
@@ -387,7 +396,7 @@ class TvSyncEngine(
                     _state.update {
                         it.copy(
                             aiLockBusy = false,
-                            statusNote = "AI Sync low confidence (${(match.confidence * 100).toInt()}%) — continuing VAD scan",
+                            statusNote = "Listening for clearer dialogue…",
                         )
                     }
                 }
@@ -395,7 +404,7 @@ class TvSyncEngine(
                 _state.update {
                     it.copy(
                         aiLockBusy = false,
-                        statusNote = err.message ?: "AI Sync failed — continuing local VAD scan",
+                        statusNote = err.message ?: "Continuing local audio sync…",
                     )
                 }
             }
@@ -597,199 +606,258 @@ class TvSyncEngine(
                             lockedAnchorElapsedMs = lockNow
                             phaseBeforePause = TvSyncPhase.LOCKED
                             lowCorrelationSpeechStreak = 0
-                            _state.update {
-                                it.copy(
-                                    phase = TvSyncPhase.LOCKED,
-                                    playbackTimeMs = match.endPlaybackMs,
-                                    pearsonR = match.pearsonR,
-                                    margin = match.margin,
-                                    statusNote = "Locked via speech rhythm (r=${String.format(Locale.US, "%.2f", match.pearsonR)})",
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    _state.update {
-                        it.copy(
-                            pearsonR = match.pearsonR,
-                            margin = match.margin,
-                            statusNote = "Matching dialogue rhythm (${match.windowSeconds.toInt()}s · r=${String.format(Locale.US, "%.2f", match.pearsonR)})…",
-                        )
-                    }
-                }
-            }
-        }
-
-        val localReq = triggerLocalDriftWindow
-        if (localReq != null && currentGrid.sizeBins > localReq.first.size) {
-            val (win, expectedMs) = localReq
-            val local = SpeechRhythmCorrelator.localSearch(
-                grid = currentGrid,
-                vadWindow = win,
-                expectedEndPlaybackMs = expectedMs,
-                radiusMs = 6_000L,
-            )
-            if (local != null) {
-                val adjNow = SystemClock.elapsedRealtime()
-                synchronized(engineLock) {
-                    if (_state.value.phase == TvSyncPhase.LOCKED) {
-                        val curPlayback = computeCurrentPlaybackMsLocked(adjNow, TvSyncPhase.LOCKED)
-                        val absErr = abs(local.errorMs)
-
-                        // 1. Seek / Intro-Skip Detection (< 0.12 correlation during active speech for ~10 s)
-                        if (maxOf(local.pearsonR, local.expectedPositionR) < 0.12f && local.vadMean >= 0.16f) {
-                            lowCorrelationSpeechStreak++
-                            if (lowCorrelationSpeechStreak >= 5) { // 5 x 2s = 10s
-                                lowCorrelationSpeechStreak = 0
-                                vad.resetCorrelationHistoryOnly()
-                                phaseBeforePause = TvSyncPhase.SEARCHING
-                                autoAiAttemptedForCurrentSearch = false
-                                speechBinsInCurrentSearch = 0
-                                overlayClient.forceClear(sessionStore.tvSyncIp.value)
                                 _state.update {
                                     it.copy(
-                                        phase = TvSyncPhase.SEARCHING,
-                                        pearsonR = 0f,
-                                        currentTvText = null,
-                                        statusNote = "Seek detected — re-locking to TV audio…",
+                                        phase = TvSyncPhase.LOCKED,
+                                        playbackTimeMs = match.endPlaybackMs,
+                                        pearsonR = match.pearsonR,
+                                        margin = match.margin,
+                                        statusNote = "Synced to TV",
                                     )
                                 }
-                                return
                             }
-                        } else if (local.pearsonR >= 0.22f) {
-                            lowCorrelationSpeechStreak = 0
                         }
+                    } else {
+                        _state.update {
+                            it.copy(
+                                pearsonR = match.pearsonR,
+                                margin = match.margin,
+                                statusNote = "Listening to TV dialogue…",
+                            )
+                        }
+                    }
+                }
+            }
 
-                        // 2. Smooth 0.35x exponential drift correction (<= 1.2s) or local snap (1.2s..6.0s)
-                        val correctionMs = when {
-                            local.pearsonR >= 0.25f && absErr in 40L..1_200L -> (local.errorMs * 0.35f).toLong()
-                            local.pearsonR >= 0.38f && absErr in 1_201L..6_000L -> local.errorMs
-                            else -> 0L
+            val localReq = triggerLocalDriftWindow
+            if (localReq != null && currentGrid.sizeBins > localReq.first.size) {
+                val (win, expectedMs) = localReq
+                val local = SpeechRhythmCorrelator.localSearch(
+                    grid = currentGrid,
+                    vadWindow = win,
+                    expectedEndPlaybackMs = expectedMs,
+                    radiusMs = 6_000L,
+                )
+                if (local != null) {
+                    val adjNow = SystemClock.elapsedRealtime()
+                    synchronized(engineLock) {
+                        if (_state.value.phase == TvSyncPhase.LOCKED) {
+                            val curPlayback = computeCurrentPlaybackMsLocked(adjNow, TvSyncPhase.LOCKED)
+                            val absErr = abs(local.errorMs)
+
+                            // 1. Seek / Intro-Skip Detection (< 0.12 correlation during active speech for ~10 s)
+                            if (maxOf(local.pearsonR, local.expectedPositionR) < 0.12f && local.vadMean >= 0.16f) {
+                                lowCorrelationSpeechStreak++
+                                if (lowCorrelationSpeechStreak >= 5) { // 5 x 2s = 10s
+                                    lowCorrelationSpeechStreak = 0
+                                    vad.resetCorrelationHistoryOnly()
+                                    phaseBeforePause = TvSyncPhase.SEARCHING
+                                    autoAiAttemptedForCurrentSearch = false
+                                    speechBinsInCurrentSearch = 0
+                                    overlayClient.forceClear(sessionStore.tvSyncIp.value)
+                                    _state.update {
+                                        it.copy(
+                                            phase = TvSyncPhase.SEARCHING,
+                                            pearsonR = 0f,
+                                            currentTvText = null,
+                                            statusNote = "Scene jump detected — re-syncing…",
+                                        )
+                                    }
+                                    return
+                                }
+                            } else if (local.pearsonR >= 0.22f) {
+                                lowCorrelationSpeechStreak = 0
+                            }
+
+                            // 2. Smooth 0.35x exponential drift correction (<= 1.2s) or local snap (1.2s..6.0s)
+                            val correctionMs = when {
+                                local.pearsonR >= 0.25f && absErr in 40L..1_200L -> (local.errorMs * 0.35f).toLong()
+                                local.pearsonR >= 0.38f && absErr in 1_201L..6_000L -> local.errorMs
+                                else -> 0L
+                            }
+                            if (correctionMs != 0L) {
+                                lockedAnchorPlaybackMs = (curPlayback + correctionMs).coerceAtLeast(0L)
+                                lockedAnchorElapsedMs = adjNow
+                            }
+                            _state.update { it.copy(pearsonR = local.pearsonR) }
                         }
-                        if (correctionMs != 0L) {
-                            lockedAnchorPlaybackMs = (curPlayback + correctionMs).coerceAtLeast(0L)
-                            lockedAnchorElapsedMs = adjNow
-                        }
-                        _state.update { it.copy(pearsonR = local.pearsonR) }
                     }
                 }
             }
         }
-    }
 
-    private fun tick20HzOverlayAndClock() {
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val st = _state.value
-        if (!st.active) return
+        private fun tick20HzOverlayAndClock() {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val st = _state.value
+            if (!st.active) return
 
-        val (playbackMs, pCues, sCues) = synchronized(engineLock) {
-            Triple(
-                computeCurrentPlaybackMsLocked(nowElapsed, st.phase),
-                primaryScoredCues,
-                secondaryRawCues,
-            )
-        }
-
-        val displayMs = (playbackMs + st.userOffsetMs).coerceAtLeast(0L)
-        val primaryIdx = findActiveScoredCueIndex(pCues, displayMs)
-        val primaryCue = pCues.getOrNull(primaryIdx)
-
-        val shouldRenderOnTv = st.phase == TvSyncPhase.LOCKED || st.phase == TvSyncPhase.PAUSED
-        val overlayText: String? = if (!shouldRenderOnTv || st.overlayTrackMode == TvOverlayTrackMode.OFF) {
-            null
-        } else {
-            when (st.overlayTrackMode) {
-                TvOverlayTrackMode.PRIMARY -> primaryCue?.text
-                TvOverlayTrackMode.PRIMARY_AUTO_HIDE -> {
-                    if (primaryCue != null && primaryCue.hasBlockingWords) primaryCue.text else null
-                }
-                TvOverlayTrackMode.TRANSLATION -> {
-                    val secCue = findActiveRawCue(sCues, displayMs)
-                    secCue?.text?.ifBlank { null } ?: primaryCue?.translationEn?.ifBlank { null }
-                }
-                TvOverlayTrackMode.DUAL -> {
-                    val jp = primaryCue?.text?.trim().orEmpty()
-                    val trans = findActiveRawCue(sCues, displayMs)?.text?.trim()
-                        ?.ifEmpty { null }
-                        ?: primaryCue?.translationEn?.trim()?.ifEmpty { null }
-                    when {
-                        jp.isNotEmpty() && !trans.isNullOrEmpty() -> "$jp\n$trans"
-                        jp.isNotEmpty() -> jp
-                        else -> trans
-                    }
-                }
-                TvOverlayTrackMode.OFF -> null
-            }
-        }
-
-        overlayClient.updateIfChanged(
-            tvIp = sessionStore.tvSyncIp.value,
-            sizePx = sessionStore.tvOverlayFontSizePx.value,
-            yOffset = sessionStore.tvOverlayYOffsetPx.value,
-            bgAlpha = sessionStore.tvOverlayBgAlpha.value,
-            text = overlayText,
-        )
-
-        if (playbackMs != st.playbackTimeMs ||
-            primaryIdx != st.activePrimaryCueIndex ||
-            overlayText != st.currentTvText
-        ) {
-            _state.update {
-                it.copy(
-                    playbackTimeMs = playbackMs,
-                    activePrimaryCueIndex = primaryIdx,
-                    currentTvText = overlayText,
+            val (playbackMs, pCues, sCues) = synchronized(engineLock) {
+                Triple(
+                    computeCurrentPlaybackMsLocked(nowElapsed, st.phase),
+                    primaryScoredCues,
+                    secondaryRawCues,
                 )
             }
-        }
-    }
 
-    private fun computeCurrentPlaybackMsLocked(nowElapsed: Long, phase: TvSyncPhase): Long {
-        return if (phase == TvSyncPhase.LOCKED) {
-            lockedAnchorPlaybackMs + (nowElapsed - lockedAnchorElapsedMs).coerceAtLeast(0L)
-        } else {
-            lockedAnchorPlaybackMs
-        }
-    }
+            val holdMs = sessionStore.tvSubtitleHoldMs.value
+            val displayMs = (playbackMs + st.userOffsetMs).coerceAtLeast(0L)
+            val primaryIdx = findDisplayScoredCueIndex(pCues, displayMs, holdMs)
+            val primaryCue = pCues.getOrNull(primaryIdx)
 
-    private fun currentAccruedPlayingMsLocked(): Long = totalAccruedPlayingMs
-
-    private fun findActiveScoredCueIndex(cues: List<ScoredCue>, timeMs: Long): Int {
-        if (cues.isEmpty()) return -1
-        var low = 0
-        var high = cues.lastIndex
-        var ans = -1
-        while (low <= high) {
-            val mid = (low + high) ushr 1
-            if (cues[mid].startMs <= timeMs) {
-                ans = mid
-                low = mid + 1
+            val shouldRenderOnTv = st.phase == TvSyncPhase.LOCKED || st.phase == TvSyncPhase.PAUSED
+            val overlayText: String? = if (!shouldRenderOnTv || st.overlayTrackMode == TvOverlayTrackMode.OFF) {
+                null
             } else {
-                high = mid - 1
+                when (st.overlayTrackMode) {
+                    TvOverlayTrackMode.PRIMARY -> primaryCue?.text
+                    TvOverlayTrackMode.PRIMARY_AUTO_HIDE -> {
+                        if (primaryCue != null && primaryCue.hasBlockingWords) primaryCue.text else null
+                    }
+                    TvOverlayTrackMode.TRANSLATION -> {
+                        val secCue = findDisplayRawCue(sCues, displayMs, holdMs)
+                        secCue?.text?.ifBlank { null } ?: primaryCue?.translationEn?.ifBlank { null }
+                    }
+                    TvOverlayTrackMode.DUAL -> {
+                        val jp = primaryCue?.text?.trim().orEmpty()
+                        val trans = findDisplayRawCue(sCues, displayMs, holdMs)?.text?.trim()
+                            ?.ifEmpty { null }
+                            ?: primaryCue?.translationEn?.trim()?.ifEmpty { null }
+                        when {
+                            jp.isNotEmpty() && !trans.isNullOrEmpty() -> "$jp\n$trans"
+                            jp.isNotEmpty() -> jp
+                            else -> trans
+                        }
+                    }
+                    TvOverlayTrackMode.OFF -> null
+                }
+            }
+
+            overlayClient.updateIfChanged(
+                tvIp = sessionStore.tvSyncIp.value,
+                sizePx = sessionStore.tvOverlayFontSizePx.value,
+                yOffset = sessionStore.tvOverlayYOffsetPx.value,
+                bgAlpha = sessionStore.tvOverlayBgAlpha.value,
+                text = overlayText,
+            )
+
+            if (playbackMs != st.playbackTimeMs ||
+                primaryIdx != st.activePrimaryCueIndex ||
+                overlayText != st.currentTvText
+            ) {
+                _state.update {
+                    it.copy(
+                        playbackTimeMs = playbackMs,
+                        activePrimaryCueIndex = primaryIdx,
+                        currentTvText = overlayText,
+                    )
+                }
             }
         }
-        return if (ans >= 0 && timeMs <= cues[ans].endMs) ans else -1
-    }
 
-    private fun findActiveRawCue(cues: List<RawTimedCue>, timeMs: Long): RawTimedCue? {
-        if (cues.isEmpty()) return null
-        var low = 0
-        var high = cues.lastIndex
-        var ans = -1
-        while (low <= high) {
-            val mid = (low + high) ushr 1
-            if (cues[mid].startMs <= timeMs) {
-                ans = mid
-                low = mid + 1
+        private fun computeCurrentPlaybackMsLocked(nowElapsed: Long, phase: TvSyncPhase): Long {
+            return if (phase == TvSyncPhase.LOCKED) {
+                lockedAnchorPlaybackMs + (nowElapsed - lockedAnchorElapsedMs).coerceAtLeast(0L)
             } else {
-                high = mid - 1
+                lockedAnchorPlaybackMs
             }
         }
-        return if (ans >= 0 && timeMs <= cues[ans].endMs) cues[ans] else null
-    }
 
-    private fun formatSec(ms: Long): String {
-        val s = (ms.coerceAtLeast(0L) / 1000L)
-        return String.format(Locale.US, "%02d:%02d", s / 60L, s % 60L)
+        private fun currentAccruedPlayingMsLocked(): Long = totalAccruedPlayingMs
+
+        private fun findDisplayScoredCueIndex(
+            cues: List<ScoredCue>,
+            timeMs: Long,
+            extraHoldMs: Long,
+        ): Int {
+            if (cues.isEmpty()) return -1
+            var low = 0
+            var high = cues.lastIndex
+            var ans = -1
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                if (cues[mid].startMs <= timeMs) {
+                    ans = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            if (ans < 0) return -1
+            val cue = cues[ans]
+            val nextStart = cues.getOrNull(ans + 1)?.startMs
+            val effectiveEnd = computeEffectiveCueDisplayEndMs(
+                startMs = cue.startMs,
+                rawEndMs = cue.endMs,
+                textLength = cue.text.length,
+                nextCueStartMs = nextStart,
+                extraHoldMs = extraHoldMs,
+            )
+            return if (timeMs <= effectiveEnd) ans else -1
+        }
+
+        private fun findDisplayRawCue(
+            cues: List<RawTimedCue>,
+            timeMs: Long,
+            extraHoldMs: Long,
+        ): RawTimedCue? {
+            if (cues.isEmpty()) return null
+            var low = 0
+            var high = cues.lastIndex
+            var ans = -1
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                if (cues[mid].startMs <= timeMs) {
+                    ans = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            if (ans < 0) return null
+            val cue = cues[ans]
+            val nextStart = cues.getOrNull(ans + 1)?.startMs
+            val effectiveEnd = computeEffectiveCueDisplayEndMs(
+                startMs = cue.startMs,
+                rawEndMs = cue.endMs,
+                textLength = cue.text.length,
+                nextCueStartMs = nextStart,
+                extraHoldMs = extraHoldMs,
+            )
+            return if (timeMs <= effectiveEnd) cue else null
+        }
+
+        private fun formatSec(ms: Long): String {
+            val s = (ms.coerceAtLeast(0L) / 1000L)
+            return String.format(Locale.US, "%02d:%02d", s / 60L, s % 60L)
+        }
+
+        companion object {
+            /**
+             * Extends tight waveform-end subtitle timestamps so lines stay comfortably readable on the TV
+             * (`>= 2.4s + 55ms/char` minimum duration and `+extraHoldMs` post-speech linger), while clamping
+             * cleanly at `nextCueStartMs - 1` so consecutive lines transition without any `CLEAR` blink.
+             */
+            fun computeEffectiveCueDisplayEndMs(
+                startMs: Long,
+                rawEndMs: Long,
+                textLength: Int,
+                nextCueStartMs: Long?,
+                extraHoldMs: Long,
+            ): Long {
+                val minDurationMs = (2_400L + textLength.coerceAtLeast(0) * 55L).coerceAtMost(6_500L)
+                val desiredEndMs = maxOf(
+                    rawEndMs + extraHoldMs.coerceAtLeast(0L),
+                    startMs + minDurationMs,
+                )
+                return if (nextCueStartMs != null) {
+                    if (nextCueStartMs <= rawEndMs) {
+                        rawEndMs
+                    } else {
+                        minOf(desiredEndMs, nextCueStartMs - 1L)
+                    }
+                } else {
+                    desiredEndMs
+                }
+            }
+        }
     }
-}

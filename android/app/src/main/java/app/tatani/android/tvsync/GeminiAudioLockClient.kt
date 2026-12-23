@@ -30,11 +30,14 @@ data class GeminiAudioLockResponse(
     val confidence: Double = 0.0,
 )
 
+data class GeminiModelOption(
+    val id: String,
+    val displayName: String,
+)
+
 /**
- * Optional instant cross-language audio-to-subtitle timestamp lock using `gemini-2.5-flash`.
- * Sends ~10 seconds of 16 kHz mono WAV audio alongside the numbered episode cue list, snapping
- * playback time across languages (e.g. Japanese audio <-> English / German / Japanese subtitles)
- * before handing maintenance back to the zero-API local speech-rhythm correlator.
+ * Optional instant cross-language audio-to-subtitle timestamp lock using live Gemini models
+ * discovered dynamically from `GET /v1beta/models` (so retired model IDs never break AI Sync).
  */
 class GeminiAudioLockClient(
     httpClient: OkHttpClient? = null,
@@ -52,16 +55,92 @@ class GeminiAudioLockClient(
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
+    /**
+     * Queries Google's live `/v1beta/models` catalog for the user's API key, returning active
+     * `gemini-*` models supporting `generateContent`, ranked with newest Flash models first.
+     */
+    suspend fun fetchAvailableModels(apiKey: String): Result<List<GeminiModelOption>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanKey = apiKey.trim()
+            if (cleanKey.isEmpty()) error("Enter your Gemini API key first.")
+
+            val collected = LinkedHashMap<String, GeminiModelOption>()
+            var pageToken: String? = null
+            var pages = 0
+
+            while (pages < 4) {
+                pages++
+                val url = if (pageToken.isNullOrBlank()) {
+                    "$MODELS_BASE_URL?pageSize=100"
+                } else {
+                    "$MODELS_BASE_URL?pageSize=100&pageToken=$pageToken"
+                }
+                val req = Request.Builder()
+                    .url(url)
+                    .header("x-goog-api-key", cleanKey)
+                    .get()
+                    .build()
+
+                http.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw IOException("HTTP ${resp.code}: ${raw.take(160)}")
+                    }
+                    val root = json.parseToJsonElement(raw).jsonObject
+                    val modelsArr = root["models"]?.jsonArray
+                    if (modelsArr != null) {
+                        for (el in modelsArr) {
+                            val obj = el.jsonObject
+                            val rawName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                            val id = rawName.removePrefix("models/").trim()
+                            if (!isEligibleMultimodalGeminiModel(id)) continue
+
+                            val methods = obj["supportedGenerationMethods"]?.jsonArray
+                                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                                .orEmpty()
+                            if ("generateContent" !in methods) continue
+
+                            val display = obj["displayName"]?.jsonPrimitive?.contentOrNull?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                                ?: id
+                            collected[id] = GeminiModelOption(id = id, displayName = display)
+                        }
+                    }
+                    pageToken = root["nextPageToken"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                }
+                if (pageToken == null) break
+            }
+
+            if (collected.isEmpty()) {
+                error("No generateContent-capable Gemini models returned for this API key.")
+            }
+
+            collected.values.sortedWith(
+                compareByDescending<GeminiModelOption> { rankModelForAudioSync(it.id) }
+                    .thenByDescending { it.id }
+            )
+        }
+    }
+
     suspend fun matchAudioClipToTimeline(
         apiKey: String,
+        modelId: String = "",
         wavBytes: ByteArray,
         cues: List<RawTimedCue>,
         clipDurationSec: Double,
+        onResolvedModel: (String) -> Unit = {},
     ): Result<GeminiAudioLockResponse> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanKey = apiKey.trim()
             if (cleanKey.isEmpty()) error("Gemini API key is not set.")
             if (cues.isEmpty()) error("No subtitle cues loaded.")
+
+            var targetModel = modelId.trim().removePrefix("models/")
+            if (targetModel.isEmpty()) {
+                val discovered = fetchAvailableModels(cleanKey).getOrThrow()
+                targetModel = discovered.first().id
+                onResolvedModel(targetModel)
+            }
 
             val cueTranscript = buildCueTranscriptForPrompt(cues)
             val base64Wav = Base64.getEncoder().encodeToString(wavBytes)
@@ -115,39 +194,63 @@ class GeminiAudioLockClient(
                 )
             }.toString()
 
-            val req = Request.Builder()
-                .url(GEMINI_FLASH_URL)
-                .header("x-goog-api-key", cleanKey)
-                .post(bodyJson.toRequestBody(jsonMedia))
-                .build()
-
-            http.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw IOException("Gemini AI Sync HTTP ${resp.code}: ${raw.take(160)}")
-                }
-                val root = json.parseToJsonElement(raw).jsonObject
-                val textPart = root["candidates"]?.jsonArray
-                    ?.firstOrNull()?.jsonObject
-                    ?.get("content")?.jsonObject
-                    ?.get("parts")?.jsonArray
-                    ?.firstOrNull()?.jsonObject
-                    ?.get("text")?.jsonPrimitive?.contentOrNull
-                    ?: error("Empty Gemini response")
-
-                val cleanedJson = textPart
-                    .trim()
-                    .removePrefix("```json")
-                    .removePrefix("```")
-                    .removeSuffix("```")
-                    .trim()
-                val parsed = json.decodeFromString<GeminiAudioLockResponse>(cleanedJson)
-                val maxEpisodeSec = (cues.maxOf { it.endMs } / 1000.0) + 90.0
-                if (parsed.timestampAtClipEndSec < 0.0 || parsed.timestampAtClipEndSec > maxEpisodeSec) {
-                    error("AI timestamp out of episode range (${parsed.timestampAtClipEndSec}s)")
-                }
-                parsed
+            try {
+                executeGenerateContent(cleanKey, targetModel, bodyJson, cues)
+            } catch (notFound: ModelNotFoundHttpException) {
+                // Selected model was retired — auto-discover live models and retry once!
+                val fallbackModel = fetchAvailableModels(cleanKey).getOrNull()
+                    ?.firstOrNull { !it.id.equals(targetModel, ignoreCase = true) }
+                    ?.id
+                    ?: throw notFound
+                onResolvedModel(fallbackModel)
+                executeGenerateContent(cleanKey, fallbackModel, bodyJson, cues)
             }
+        }
+    }
+
+    private class ModelNotFoundHttpException(message: String) : IOException(message)
+
+    private fun executeGenerateContent(
+        apiKey: String,
+        modelId: String,
+        bodyJson: String,
+        cues: List<RawTimedCue>,
+    ): GeminiAudioLockResponse {
+        val req = Request.Builder()
+            .url("$MODELS_BASE_URL/$modelId:generateContent")
+            .header("x-goog-api-key", apiKey)
+            .post(bodyJson.toRequestBody(jsonMedia))
+            .build()
+
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (resp.code == 404) {
+                throw ModelNotFoundHttpException("Model '$modelId' is no longer available (HTTP 404).")
+            }
+            if (!resp.isSuccessful) {
+                throw IOException("AI Sync ($modelId) HTTP ${resp.code}: ${raw.take(160)}")
+            }
+            val root = json.parseToJsonElement(raw).jsonObject
+            val textPart = root["candidates"]?.jsonArray
+                ?.firstOrNull()?.jsonObject
+                ?.get("content")?.jsonObject
+                ?.get("parts")?.jsonArray
+                ?.firstOrNull()?.jsonObject
+                ?.get("text")?.jsonPrimitive?.contentOrNull
+                ?: error("Empty Gemini response")
+
+            val cleanedJson = textPart
+                .trim()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            val parsed = json.decodeFromString<GeminiAudioLockResponse>(cleanedJson)
+            val maxEpisodeSec = (cues.maxOf { it.endMs } / 1000.0) + 90.0
+            if (parsed.timestampAtClipEndSec < 0.0 || parsed.timestampAtClipEndSec > maxEpisodeSec) {
+                error("AI timestamp out of episode range (${parsed.timestampAtClipEndSec}s)")
+            }
+            return parsed
         }
     }
 
@@ -166,7 +269,44 @@ class GeminiAudioLockClient(
     }
 
     companion object {
-        private const val GEMINI_FLASH_URL =
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        private const val MODELS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+        internal fun isEligibleMultimodalGeminiModel(id: String): Boolean {
+            val lower = id.lowercase(Locale.US)
+            if (!lower.startsWith("gemini-")) return false
+            val excludedTokens = listOf(
+                "embedding",
+                "imagen",
+                "veo",
+                "-tts",
+                "aqa",
+                "robotics",
+                "computer-use",
+                "image-generation",
+                "live",
+            )
+            return excludedTokens.none { it in lower }
+        }
+
+        internal fun rankModelForAudioSync(id: String): Int {
+            val lower = id.lowercase(Locale.US)
+            val genScore = when {
+                lower.startsWith("gemini-4") -> 400
+                lower.startsWith("gemini-3.5") -> 350
+                lower.startsWith("gemini-3.1") -> 310
+                lower.startsWith("gemini-3") -> 300
+                lower.startsWith("gemini-2.5") -> 250
+                lower.startsWith("gemini-2") -> 200
+                else -> 100
+            }
+            val tierScore = when {
+                "flash" in lower && "lite" !in lower -> 40
+                "flash-lite" in lower -> 35
+                "pro" in lower -> 20
+                else -> 10
+            }
+            val aliasPenalty = if ("latest" in lower || "001" in lower || "002" in lower) -2 else 0
+            return genScore + tierScore + aliasPenalty
+        }
     }
 }

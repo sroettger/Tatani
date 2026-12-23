@@ -2,13 +2,13 @@ package app.tatani.android.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -16,8 +16,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -25,6 +27,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -39,9 +43,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,6 +60,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import app.tatani.android.data.remote.SessionStore
 import app.tatani.android.tvsync.TvDaemonProbeResult
+import app.tatani.android.tvsync.TvSyncEngine
 import app.tatani.android.tvsync.TvSyncProtocols
 import app.tatani.android.ui.theme.AmberAccent
 import app.tatani.android.ui.theme.CrimsonAgain
@@ -65,6 +72,7 @@ import app.tatani.android.ui.theme.VermilionPrimary
 import app.tatani.android.ui.theme.WashiForeground
 import app.tatani.android.ui.theme.WashiMuted
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -78,6 +86,7 @@ import kotlin.math.roundToInt
 @Composable
 fun TvSyncSettingsDialog(
     sessionStore: SessionStore,
+    tvSyncEngine: TvSyncEngine,
     isSyncCurrentlyActive: Boolean = false,
     onDismiss: () -> Unit,
 ) {
@@ -86,19 +95,30 @@ fun TvSyncSettingsDialog(
     val savedFontPx by sessionStore.tvOverlayFontSizePx.collectAsState()
     val savedYOffsetPx by sessionStore.tvOverlayYOffsetPx.collectAsState()
     val savedBgAlpha by sessionStore.tvOverlayBgAlpha.collectAsState()
+    val savedHoldMs by sessionStore.tvSubtitleHoldMs.collectAsState()
     val savedTransLang by sessionStore.tvTranslationLang.collectAsState()
     val savedGeminiKey by sessionStore.tvGeminiApiKey.collectAsState()
+    val savedGeminiModel by sessionStore.tvGeminiModel.collectAsState()
+    val cachedModels by sessionStore.tvGeminiCachedModels.collectAsState()
 
     var ipInput by remember(savedIp) { mutableStateOf(savedIp) }
     var fontSlider by remember(savedFontPx) { mutableFloatStateOf(savedFontPx.toFloat()) }
     var yOffsetSlider by remember(savedYOffsetPx) { mutableFloatStateOf(savedYOffsetPx.toFloat()) }
     var bgAlphaSlider by remember(savedBgAlpha) { mutableFloatStateOf(savedBgAlpha.toFloat()) }
+    var selectedHoldMs by remember(savedHoldMs) { mutableLongStateOf(savedHoldMs) }
     var selectedTransLang by remember(savedTransLang) { mutableStateOf(savedTransLang) }
     var geminiKeyInput by remember(savedGeminiKey) { mutableStateOf(savedGeminiKey) }
+    var selectedModelId by remember(savedGeminiModel) { mutableStateOf(savedGeminiModel) }
     var showGeminiKey by remember { mutableStateOf(false) }
 
     var probing by remember { mutableStateOf(false) }
     var probeResult by remember { mutableStateOf<TvDaemonProbeResult?>(null) }
+    var previewClearJob by remember { mutableStateOf<Job?>(null) }
+
+    var fetchingModels by remember { mutableStateOf(false) }
+    var modelFetchError by remember { mutableStateOf<String?>(null) }
+    var modelFetchCount by remember { mutableStateOf<Int?>(null) }
+    var modelMenuExpanded by remember { mutableStateOf(false) }
 
     fun persistAll() {
         sessionStore.setTvSyncIp(ipInput.trim().ifEmpty { SessionStore.DEFAULT_TV_IP })
@@ -107,8 +127,88 @@ fun TvSyncSettingsDialog(
             yOffsetPx = yOffsetSlider.roundToInt(),
             bgAlpha = bgAlphaSlider.roundToInt(),
         )
+        sessionStore.setTvSubtitleHoldMs(selectedHoldMs)
         sessionStore.setTvTranslationLang(selectedTransLang)
         sessionStore.setTvGeminiApiKey(geminiKeyInput)
+        sessionStore.setTvGeminiModel(selectedModelId)
+    }
+
+    fun sendStylePreviewToTvIfSafe() {
+        if (isSyncCurrentlyActive) return
+        val targetIp = ipInput.trim().ifEmpty { SessionStore.DEFAULT_TV_IP }
+        val fPx = fontSlider.roundToInt()
+        val yPx = yOffsetSlider.roundToInt()
+        val alpha = bgAlphaSlider.roundToInt()
+        previewClearJob?.cancel()
+        previewClearJob = scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    DatagramSocket().use { sock ->
+                        val payload = TvSyncProtocols.formatOverlayShowCommand(
+                            sizePx = fPx,
+                            yOffset = yPx,
+                            bgAlpha = alpha,
+                            text = "字幕プレビュー · Tatani TV Subtitles",
+                        )
+                        sock.send(
+                            DatagramPacket(
+                                payload,
+                                payload.size,
+                                InetAddress.getByName(targetIp),
+                                TvSyncProtocols.OVERLAY_PORT,
+                            )
+                        )
+                    }
+                }
+            }
+            delay(4_500L)
+            if (!isSyncCurrentlyActive) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        DatagramSocket().use { sock ->
+                            val clear = "CLEAR".toByteArray(StandardCharsets.US_ASCII)
+                            sock.send(
+                                DatagramPacket(
+                                    clear,
+                                    clear.size,
+                                    InetAddress.getByName(targetIp),
+                                    TvSyncProtocols.OVERLAY_PORT,
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun triggerFetchModels() {
+        val cleanKey = geminiKeyInput.trim()
+        if (cleanKey.isEmpty() || fetchingModels) return
+        sessionStore.setTvGeminiApiKey(cleanKey)
+        scope.launch {
+            fetchingModels = true
+            modelFetchError = null
+            val res = tvSyncEngine.fetchAvailableGeminiModels(cleanKey)
+            fetchingModels = false
+            res.onSuccess { options ->
+                val ids = options.map { it.id }
+                sessionStore.setTvGeminiCachedModels(ids)
+                modelFetchCount = ids.size
+                val chosen = if (selectedModelId in ids) selectedModelId else ids.first()
+                selectedModelId = chosen
+                sessionStore.setTvGeminiModel(chosen)
+            }.onFailure { err ->
+                modelFetchError = err.message ?: "Couldn't fetch Gemini models."
+            }
+        }
+    }
+
+    // Auto-fetch models if a key was already saved and the model list hasn't been loaded yet
+    LaunchedEffect(Unit) {
+        if (geminiKeyInput.isNotBlank() && cachedModels.isEmpty()) {
+            triggerFetchModels()
+        }
     }
 
     AlertDialog(
@@ -128,7 +228,7 @@ fun TvSyncSettingsDialog(
                     tint = VermilionPrimary,
                     modifier = Modifier.size(22.dp),
                 )
-                Text("Samsung TV Live Sync")
+                Text("TV Subtitles Setup")
             }
         },
         text = {
@@ -138,16 +238,10 @@ fun TvSyncSettingsDialog(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
             ) {
-                Text(
-                    text = "Streams live HDMI audio over LAN (:8892) to lock subtitle timestamps offline and renders crisp antialiased subtitles on your TV's X11 overlay (:8895).",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = WashiMuted,
-                )
-
                 OutlinedTextField(
                     value = ipInput,
                     onValueChange = { ipInput = it },
-                    label = { Text("Samsung TV LAN IP") },
+                    label = { Text("TV Local IP Address") },
                     placeholder = { Text(SessionStore.DEFAULT_TV_IP) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -160,35 +254,17 @@ fun TvSyncSettingsDialog(
                             probing = true
                             probeResult = null
                             val targetIp = ipInput.trim().ifEmpty { SessionStore.DEFAULT_TV_IP }
-                            val fPx = fontSlider.roundToInt()
-                            val yPx = yOffsetSlider.roundToInt()
-                            val alpha = bgAlphaSlider.roundToInt()
                             val res = TvSyncProtocols.probeTvDaemons(
                                 tvIp = targetIp,
-                                fontSizePx = fPx,
-                                yOffsetPx = yPx,
-                                bgAlpha = alpha,
-                                showPreviewOnTv = !isSyncCurrentlyActive,
+                                fontSizePx = fontSlider.roundToInt(),
+                                yOffsetPx = yOffsetSlider.roundToInt(),
+                                bgAlpha = bgAlphaSlider.roundToInt(),
+                                showPreviewOnTv = false,
                             )
                             probeResult = res
                             probing = false
                             if (res.overlayReachable && !isSyncCurrentlyActive) {
-                                delay(2600L)
-                                withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        DatagramSocket().use { sock ->
-                                            val clear = "CLEAR".toByteArray(StandardCharsets.US_ASCII)
-                                            sock.send(
-                                                DatagramPacket(
-                                                    clear,
-                                                    clear.size,
-                                                    InetAddress.getByName(targetIp),
-                                                    TvSyncProtocols.OVERLAY_PORT,
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
+                                sendStylePreviewToTvIfSafe()
                             }
                         }
                     },
@@ -203,10 +279,10 @@ fun TvSyncSettingsDialog(
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("Testing :8895 & :8892…")
+                        Text("Checking TV…")
                     } else {
                         Text(
-                            text = if (isSyncCurrentlyActive) "Test TV Connection" else "Test Connection & Preview on TV",
+                            text = if (isSyncCurrentlyActive) "Check TV Connection" else "Test Connection & Preview on TV",
                             color = WashiForeground,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -250,13 +326,52 @@ fun TvSyncSettingsDialog(
 
                 HorizontalDivider(color = SumiBorder)
 
+                // Subtitle Hold / Reading Duration
+                Text(
+                    text = "Subtitle Hold Time",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Keeps lines on the TV after speech ends so short lines never vanish before you finish reading (never overlaps the next line).",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = WashiMuted,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val holdOptions = listOf(
+                        1_000L to "+1s",
+                        2_200L to "+2.2s",
+                        4_000L to "+4s",
+                        SessionStore.HOLD_UNTIL_NEXT_LINE_MS to "Until next line",
+                    )
+                    for ((ms, label) in holdOptions) {
+                        FilterChip(
+                            selected = selectedHoldMs == ms,
+                            onClick = {
+                                selectedHoldMs = ms
+                                sessionStore.setTvSubtitleHoldMs(ms)
+                            },
+                            label = { Text(label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = VermilionPrimary.copy(alpha = 0.22f),
+                                selectedLabelColor = WashiForeground,
+                            ),
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = SumiBorder)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "TV X11 Overlay Style",
+                        text = "TV Subtitle Appearance",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -266,13 +381,13 @@ fun TvSyncSettingsDialog(
                             yOffsetSlider = 24f
                             bgAlphaSlider = 145f
                             sessionStore.setTvOverlayStyle(52, 24, 145)
+                            if (probeResult?.overlayReachable == true) sendStylePreviewToTvIfSafe()
                         }
                     ) {
-                        Text("Reset Defaults", style = MaterialTheme.typography.labelMedium)
+                        Text("Reset", style = MaterialTheme.typography.labelMedium)
                     }
                 }
 
-                // Font size slider (24..96 px)
                 Column {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -295,6 +410,9 @@ fun TvSyncSettingsDialog(
                                 bgAlphaSlider.roundToInt(),
                             )
                         },
+                        onValueChangeFinished = {
+                            if (probeResult?.overlayReachable == true) sendStylePreviewToTvIfSafe()
+                        },
                         valueRange = 24f..96f,
                         colors = SliderDefaults.colors(
                             thumbColor = VermilionPrimary,
@@ -303,7 +421,6 @@ fun TvSyncSettingsDialog(
                     )
                 }
 
-                // Bottom Y Offset slider (0..180 px)
                 Column {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -326,6 +443,9 @@ fun TvSyncSettingsDialog(
                                 bgAlphaSlider.roundToInt(),
                             )
                         },
+                        onValueChangeFinished = {
+                            if (probeResult?.overlayReachable == true) sendStylePreviewToTvIfSafe()
+                        },
                         valueRange = 0f..180f,
                         colors = SliderDefaults.colors(
                             thumbColor = VermilionPrimary,
@@ -334,16 +454,15 @@ fun TvSyncSettingsDialog(
                     )
                 }
 
-                // Backdrop pill opacity slider (0..235)
                 Column {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text("Backdrop Pill Opacity", style = MaterialTheme.typography.labelMedium, color = WashiMuted)
+                        Text("Backdrop Opacity", style = MaterialTheme.typography.labelMedium, color = WashiMuted)
                         val alphaInt = bgAlphaSlider.roundToInt()
                         Text(
-                            text = if (alphaInt == 0) "0 (Outline only)" else "$alphaInt / 235",
+                            text = if (alphaInt == 0) "Outline only" else "${(alphaInt * 100) / 235}%",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -358,6 +477,9 @@ fun TvSyncSettingsDialog(
                                 it.roundToInt(),
                             )
                         },
+                        onValueChangeFinished = {
+                            if (probeResult?.overlayReachable == true) sendStylePreviewToTvIfSafe()
+                        },
                         valueRange = 0f..235f,
                         colors = SliderDefaults.colors(
                             thumbColor = VermilionPrimary,
@@ -369,14 +491,9 @@ fun TvSyncSettingsDialog(
                 HorizontalDivider(color = SumiBorder)
 
                 Text(
-                    text = "TV Translation Track Language",
+                    text = "TV Translation Language",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    text = "Used when TV Overlay Track is set to \"TV: Translation\" or \"TV: Dual\" so you can show English/German on the TV while keeping Japanese clickable on your phone.",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = WashiMuted,
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -407,12 +524,12 @@ fun TvSyncSettingsDialog(
                 HorizontalDivider(color = SumiBorder)
 
                 Text(
-                    text = "Optional Instant AI Lock (Gemini 2.5 Flash)",
+                    text = "Optional AI Instant Sync",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "Offline speech-rhythm sync always runs with zero API calls. Adding an optional Gemini API key unlocks ~8s instant cross-language lock (JP audio → EN/DE/JP cues) and the manual \"✦ AI Sync\" button.",
+                    text = "Local audio sync works offline with zero API calls. Add a Gemini API key if you also want faster ~8s cross-language audio matching.",
                     style = MaterialTheme.typography.labelMedium,
                     color = WashiMuted,
                 )
@@ -433,6 +550,117 @@ fun TvSyncSettingsDialog(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = ::triggerFetchModels,
+                        enabled = geminiKeyInput.isNotBlank() && !fetchingModels,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (fetchingModels) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = VermilionPrimary,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        } else {
+                            Icon(
+                                Icons.Outlined.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (fetchingModels) "Fetching available models…" else "Fetch Available Models",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+
+                if (!modelFetchError.isNullOrBlank()) {
+                    Text(
+                        text = modelFetchError!!,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = CrimsonAgain,
+                    )
+                } else if (modelFetchCount != null) {
+                    Text(
+                        text = "Found $modelFetchCount active models — choose one below:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = JadeSuccess,
+                    )
+                }
+
+                val availableModels = remember(cachedModels, selectedModelId) {
+                    if (selectedModelId.isNotBlank() && selectedModelId !in cachedModels) {
+                        listOf(selectedModelId) + cachedModels
+                    } else {
+                        cachedModels
+                    }
+                }
+
+                if (availableModels.isNotEmpty()) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            onClick = { modelMenuExpanded = true },
+                            shape = RoundedCornerShape(12.dp),
+                            color = SumiElevated,
+                            border = BorderStroke(1.dp, SumiBorder),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Selected Model",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = WashiMuted,
+                                    )
+                                    Text(
+                                        text = selectedModelId.ifBlank { availableModels.first() },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.Outlined.ArrowDropDown,
+                                    contentDescription = "Choose model",
+                                    tint = WashiForeground,
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = modelMenuExpanded,
+                            onDismissRequest = { modelMenuExpanded = false },
+                        ) {
+                            for (modelId in availableModels) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = modelId,
+                                            fontWeight = if (modelId == selectedModelId) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (modelId == selectedModelId) JadeSuccess else WashiForeground,
+                                        )
+                                    },
+                                    onClick = {
+                                        selectedModelId = modelId
+                                        sessionStore.setTvGeminiModel(modelId)
+                                        modelMenuExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -443,12 +671,7 @@ fun TvSyncSettingsDialog(
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = VermilionPrimary),
             ) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
+                Text("Done")
             }
         },
     )

@@ -5,6 +5,7 @@ import app.tatani.android.tvsync.GeminiAudioLockClient
 import app.tatani.android.tvsync.SpeechRhythmCorrelator
 import app.tatani.android.tvsync.SubtitleTimelineGrid
 import app.tatani.android.tvsync.TvPcmRingBuffer
+import app.tatani.android.tvsync.TvSyncEngine
 import app.tatani.android.tvsync.TvSyncProtocols
 import app.tatani.android.tvsync.TvVoiceActivityDetector
 import app.tatani.android.tvsync.VadFrameOutput
@@ -241,40 +242,94 @@ class TvSyncDspAndProtocolTest {
     }
 
     @Test
-    fun `GeminiAudioLockClient formats cue transcript and parses gemini-2-5-flash JSON lock response`() = runTest {
+    fun `GeminiAudioLockClient fetches live models, ranks modern Flash first, and recovers automatically from retired 404 model`() = runTest {
         var capturedBody = ""
+        val calledUrls = ArrayList<String>()
         val mockHttp = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request()
-                val buf = okio.Buffer()
-                req.body?.writeTo(buf)
-                capturedBody = buf.readUtf8()
-                val geminiReply = """
-                    {
-                      "candidates": [
-                        {
-                          "content": {
-                            "parts": [
-                              {
-                                "text": "{\"cue_index\": 2, \"timestamp_at_clip_end_sec\": 84.6, \"confidence\": 0.93}"
-                              }
-                            ]
-                          }
-                        }
-                      ]
+                val url = req.url.toString()
+                calledUrls += url
+                when {
+                    req.method == "GET" && url.contains("/v1beta/models") -> {
+                        val catalogJson = """
+                            {
+                              "models": [
+                                {
+                                  "name": "models/text-embedding-004",
+                                  "displayName": "Text Embedding",
+                                  "supportedGenerationMethods": ["embedContent"]
+                                },
+                                {
+                                  "name": "models/gemini-3.1-pro-preview",
+                                  "displayName": "Gemini 3.1 Pro",
+                                  "supportedGenerationMethods": ["generateContent"]
+                                },
+                                {
+                                  "name": "models/gemini-3.5-flash",
+                                  "displayName": "Gemini 3.5 Flash",
+                                  "supportedGenerationMethods": ["generateContent"]
+                                },
+                                {
+                                  "name": "models/gemini-3.5-flash-tts",
+                                  "displayName": "Gemini TTS",
+                                  "supportedGenerationMethods": ["generateContent"]
+                                }
+                              ]
+                            }
+                        """.trimIndent()
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(catalogJson.toResponseBody("application/json".toMediaType()))
+                            .build()
                     }
-                """.trimIndent()
-                Response.Builder()
-                    .request(req)
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body(geminiReply.toResponseBody("application/json".toMediaType()))
-                    .build()
+                    url.contains("gemini-2.5-flash:generateContent") -> {
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(404)
+                            .message("Not Found")
+                            .body("""{"error":{"code":404,"message":"Model retired"}}""".toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                    else -> {
+                        val buf = okio.Buffer()
+                        req.body?.writeTo(buf)
+                        capturedBody = buf.readUtf8()
+                        val geminiReply = """
+                            {
+                              "candidates": [
+                                {
+                                  "content": {
+                                    "parts": [
+                                      {
+                                        "text": "{\"cue_index\": 2, \"timestamp_at_clip_end_sec\": 84.6, \"confidence\": 0.93}"
+                                      }
+                                    ]
+                                  }
+                                }
+                              ]
+                            }
+                        """.trimIndent()
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(200)
+                            .message("OK")
+                            .body(geminiReply.toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                }
             }
             .build()
 
         val client = GeminiAudioLockClient(mockHttp)
+        val discovered = client.fetchAvailableModels("test-gemini-key").getOrThrow()
+        assertEquals(listOf("gemini-3.5-flash", "gemini-3.1-pro-preview"), discovered.map { it.id })
+
         val cues = listOf(
             RawTimedCue(10_000L, 13_000L, "Target translation line one"),
             RawTimedCue(40_000L, 44_000L, "Line two"),
@@ -282,19 +337,47 @@ class TvSyncDspAndProtocolTest {
         )
         val wav = TvSyncProtocols.encodeMono16BitWav(ShortArray(1600), 16_000)
 
+        var resolvedFallbackModel = ""
         val res = client.matchAudioClipToTimeline(
             apiKey = "test-gemini-key",
+            modelId = "gemini-2.5-flash", // retired -> returns 404 -> auto-discovers gemini-3.5-flash!
             wavBytes = wav,
             cues = cues,
             clipDurationSec = 10.0,
+            onResolvedModel = { resolvedFallbackModel = it },
         )
         assertTrue(res.isSuccess)
         val lock = res.getOrThrow()
+        assertEquals("gemini-3.5-flash", resolvedFallbackModel)
         assertEquals(2, lock.cueIndex)
         assertEquals(84.6, lock.timestampAtClipEndSec, 0.001)
         assertEquals(0.93, lock.confidence, 0.001)
         assertTrue(capturedBody.contains("audio/wav"))
         assertTrue(capturedBody.contains("[2 | 81.2-85.0] I won't back down now!"))
+        assertTrue(calledUrls.any { it.contains("gemini-3.5-flash:generateContent") })
+    }
+
+    @Test
+    fun `computeEffectiveCueDisplayEndMs holds short subtitles comfortably and bridges small gaps without overlapping next cue`() {
+        // 1. Short 0.6s exclamation ("待て！") followed by a 6s pause -> stays visible for >= 2.8s instead of flashing 0.6s
+        val shortEnd = TvSyncEngine.computeEffectiveCueDisplayEndMs(
+            startMs = 10_000L,
+            rawEndMs = 10_600L,
+            textLength = 3,
+            nextCueStartMs = 17_000L,
+            extraHoldMs = 2_200L,
+        )
+        assertEquals(12_800L, shortEnd)
+
+        // 2. Back-to-back dialogue lines with a 350ms breath gap -> clamps cleanly to nextCueStartMs - 1 (no CLEAR blink!)
+        val bridgedEnd = TvSyncEngine.computeEffectiveCueDisplayEndMs(
+            startMs = 20_000L,
+            rawEndMs = 21_500L,
+            textLength = 14,
+            nextCueStartMs = 21_850L,
+            extraHoldMs = 2_200L,
+        )
+        assertEquals(21_849L, bridgedEnd)
     }
 
     @Test

@@ -863,11 +863,11 @@ internal fun AccountSettingsModal(
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "Samsung TV Live Sync",
+                        text = "TV Subtitles",
                         style = MaterialTheme.typography.titleMedium,
                     )
                     Text(
-                        text = "Syncs live HDMI audio (:8892) to your subtitle track and renders subtitles on your TV's X11 overlay (:8895).",
+                        text = "Configure your TV IP, subtitle appearance, hold time, and optional AI instant sync.",
                         style = MaterialTheme.typography.labelMedium,
                         color = WashiMuted,
                     )
@@ -884,7 +884,7 @@ internal fun AccountSettingsModal(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "TV Live Sync Settings ($tvIp)",
+                            text = "TV Subtitles Setup ($tvIp)",
                             color = WashiForeground,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -958,6 +958,7 @@ internal fun AccountSettingsModal(
     if (tvSettingsOpen) {
         TvSyncSettingsDialog(
             sessionStore = viewModel.sessionStore,
+            tvSyncEngine = viewModel.tvSyncEngine,
             isSyncCurrentlyActive = tvSyncState.active,
             onDismiss = { tvSettingsOpen = false },
         )

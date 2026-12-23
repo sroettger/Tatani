@@ -154,6 +154,25 @@ class SessionStore private constructor(
     )
     val tvGeminiApiKey: StateFlow<String> = _tvGeminiApiKey.asStateFlow()
 
+    private val _tvGeminiModel = MutableStateFlow(
+        backing.getString("tv_gemini_model", "")?.trim().orEmpty()
+    )
+    val tvGeminiModel: StateFlow<String> = _tvGeminiModel.asStateFlow()
+
+    private val _tvGeminiCachedModels = MutableStateFlow(
+        backing.getString("tv_gemini_cached_models", "")
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+    )
+    val tvGeminiCachedModels: StateFlow<List<String>> = _tvGeminiCachedModels.asStateFlow()
+
+    private val _tvSubtitleHoldMs = MutableStateFlow(
+        backing.getLong("tv_subtitle_hold_ms", DEFAULT_TV_HOLD_MS).coerceIn(0L, 30_000L)
+    )
+    val tvSubtitleHoldMs: StateFlow<Long> = _tvSubtitleHoldMs.asStateFlow()
+
     private fun loadFromBacking(): AuthSession? {
         val uid = backing.getString("user_id", null) ?: return null
         val access = backing.getString("access_token", null) ?: return null
@@ -256,6 +275,33 @@ class SessionStore private constructor(
     }
 
     @Synchronized
+    fun setTvGeminiModel(model: String) {
+        val cleaned = model.trim().removePrefix("models/")
+        backing.edit {
+            if (cleaned.isEmpty()) remove("tv_gemini_model")
+            else putString("tv_gemini_model", cleaned)
+        }
+        _tvGeminiModel.value = cleaned
+    }
+
+    @Synchronized
+    fun setTvGeminiCachedModels(models: List<String>) {
+        val cleaned = models.map { it.trim().removePrefix("models/") }.filter { it.isNotEmpty() }.distinct()
+        backing.edit {
+            if (cleaned.isEmpty()) remove("tv_gemini_cached_models")
+            else putString("tv_gemini_cached_models", cleaned.joinToString(","))
+        }
+        _tvGeminiCachedModels.value = cleaned
+    }
+
+    @Synchronized
+    fun setTvSubtitleHoldMs(holdMs: Long) {
+        val clamped = holdMs.coerceIn(0L, 30_000L)
+        backing.edit { putLong("tv_subtitle_hold_ms", clamped) }
+        _tvSubtitleHoldMs.value = clamped
+    }
+
+    @Synchronized
     fun getTvSyncOffsetMs(scopeKey: String): Long {
         if (scopeKey.isBlank()) return 0L
         return backing.getLong("tv_sync_offset_ms:$scopeKey", 0L).coerceIn(-600_000L, 600_000L)
@@ -341,6 +387,8 @@ class SessionStore private constructor(
 
     companion object {
         const val DEFAULT_TV_IP = "192.168.1.211"
+        const val DEFAULT_TV_HOLD_MS = 2_200L
+        const val HOLD_UNTIL_NEXT_LINE_MS = 30_000L
 
         fun inMemory(initialSession: AuthSession? = null): SessionStore {
             val store = SessionStore(InMemorySessionBacking())
