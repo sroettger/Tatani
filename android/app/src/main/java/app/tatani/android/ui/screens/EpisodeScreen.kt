@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Cast
 import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.GridView
@@ -82,6 +83,7 @@ fun EpisodeScreen(
     episodeId: String,
     onBack: () -> Unit,
     onStartLearn: (String) -> Unit,
+    onOpenWatchCompanion: (String) -> Unit = {},
     onGoSprint: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -372,6 +374,33 @@ fun EpisodeScreen(
                     Spacer(Modifier.width(5.dp))
                     Text("Watch Bingo", fontWeight = FontWeight.SemiBold)
                 }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            OutlinedButton(
+                onClick = { onOpenWatchCompanion(episodeId) },
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    1.2.dp,
+                    if (isWatchReady) JadeSuccess else AmberAccent.copy(alpha = 0.65f),
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.Cast,
+                    contentDescription = null,
+                    tint = if (isWatchReady) JadeSuccess else AmberAccent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Live Watch Companion (Chromecast Sync)",
+                    fontWeight = FontWeight.SemiBold,
+                    color = WashiForeground,
+                )
             }
 
             Spacer(Modifier.height(10.dp))

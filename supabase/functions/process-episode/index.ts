@@ -20,13 +20,15 @@ import {
   sampleKitsunekkoSiblingDialogues,
   type SeasonRankedVocab,
 } from "../_shared/season-corpus.ts";
-import { cleanSubtitleDialogue } from "../_shared/subtitles.ts";
+import { cleanSubtitleDialogue, parseTimedSubtitleCues } from "../_shared/subtitles.ts";
 import {
+  alignJapaneseCues,
   extractVocabFromSubtitles,
   extractWordSetFromSubtitles,
+  type AlignedSubtitleCue,
   type VocabEntry,
 } from "../_shared/tokenize-jp.ts";
-import { extractVocabLatin } from "../_shared/tokenize-latin.ts";
+import { alignLatinCues, extractVocabLatin } from "../_shared/tokenize-latin.ts";
 import { getUserLanguages, uiLanguageName } from "../_shared/languages.ts";
 
 const MAX_SUBTITLE_LENGTH = 600_000;
@@ -298,6 +300,28 @@ function buildTopSentences(vocab: CachedVocabItem[]): { jp: string; en: string }
   return sentences;
 }
 
+function buildCueTranslationMap(
+  vocab: ReadonlyArray<{ example_sentence_jp?: string; example_sentence_en?: string }>,
+  sentences?: ReadonlyArray<{ jp?: string; en?: string }>,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const v of vocab) {
+    const jp = typeof v.example_sentence_jp === "string" ? v.example_sentence_jp.trim() : "";
+    const en = typeof v.example_sentence_en === "string" ? v.example_sentence_en.trim() : "";
+    if (jp && en && !map.has(jp)) {
+      map.set(jp, en);
+    }
+  }
+  for (const s of sentences ?? []) {
+    const jp = typeof s?.jp === "string" ? s.jp.trim() : "";
+    const en = typeof s?.en === "string" ? s.en.trim() : "";
+    if (jp && en && !map.has(jp)) {
+      map.set(jp, en);
+    }
+  }
+  return map;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
   try {
@@ -305,12 +329,11 @@ Deno.serve(async (req) => {
     if (auth instanceof Response) return auth;
     const { userId } = auth;
 
-    const aiApiKey = getAiApiKey(req);
-
-    const { episode_id, subtitle_text, wait } = (await req.json()) as {
+    const { episode_id, subtitle_text, wait, force_cues_replace } = (await req.json()) as {
       episode_id?: unknown;
       subtitle_text?: unknown;
       wait?: unknown;
+      force_cues_replace?: unknown;
     };
     if (typeof episode_id !== "string" || !episode_id.trim() || typeof subtitle_text !== "string" || !subtitle_text.trim()) {
       return jsonResponse({ error: "episode_id and subtitle_text required" }, 400);
@@ -366,17 +389,48 @@ Deno.serve(async (req) => {
     const explainLang = uiLanguageName(uiLanguage);
     const isJapanese = learning.code === "ja";
 
+    const rawTimedCues = parseTimedSubtitleCues(subtitle_text);
+
     // Cache hit? Cache is keyed per (episode_id, language).
+    // If vocab is already cached but timed `cues` are missing (or explicitly replaced via local file import),
+    // backfill `cues` immediately using kuromoji/latin tokenizer with ZERO Gemini AI calls!
     const { data: existing } = await supabase
       .from("episode_vocab_cache")
-      .select("vocab,grammar,sentences")
+      .select("vocab,grammar,sentences,cues")
       .eq("episode_id", episode_id)
       .eq("language", learning.code)
       .maybeSingle();
     if (existing && Array.isArray(existing.vocab) && existing.vocab.length > 0) {
+      const existingCues = Array.isArray((existing as { cues?: unknown }).cues)
+        ? ((existing as { cues: AlignedSubtitleCue[] }).cues)
+        : [];
+      if ((existingCues.length === 0 || force_cues_replace === true) && rawTimedCues.length > 0) {
+        const translationsByText = buildCueTranslationMap(
+          existing.vocab as CachedVocabItem[],
+          Array.isArray(existing.sentences) ? (existing.sentences as Array<{ jp?: string; en?: string }>) : [],
+        );
+        const backfilledCues = isJapanese
+          ? await alignJapaneseCues(rawTimedCues, { translationsByText })
+          : alignLatinCues(rawTimedCues, learning.code, { translationsByText });
+        await supabase
+          .from("episode_vocab_cache")
+          .update({ cues: backfilledCues })
+          .eq("episode_id", episode_id)
+          .eq("language", learning.code);
+        await supabase.from("episodes").update({ processing_status: "ready" }).eq("id", episode_id);
+        return jsonResponse({
+          cached: true,
+          cues_backfilled: true,
+          cues_count: backfilledCues.length,
+          ...existing,
+          cues: backfilledCues,
+        });
+      }
       await supabase.from("episodes").update({ processing_status: "ready" }).eq("id", episode_id);
-      return jsonResponse({ cached: true, ...existing });
+      return jsonResponse({ cached: true, cues_count: existingCues.length, ...existing });
     }
+
+    const aiApiKey = getAiApiKey(req);
 
     const cleaned = cleanSubtitleDialogue(subtitle_text);
     if (!cleaned.trim()) {
@@ -518,6 +572,7 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
       trackProgress: boolean,
     ): Promise<{
       vocab: CachedVocabItem[];
+      excludedWords: Set<string>;
       grammarMap: Map<string, GrammarItem>;
       okBatches: number;
       totalBatches: number;
@@ -578,11 +633,14 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
         }
       }
 
+      const excludedWords = new Set<string>();
       const vocab: CachedVocabItem[] = slice
         .map((v) => {
           const m = allMeanings.get(v.word);
           const level = isJapanese ? v.level : (m?.level ?? "none");
           const meaning = (m?.meaning ?? "").trim();
+          const skipCard = Boolean(m?.exclude_from_flashcards) || isNonStandaloneMeaning(meaning);
+          if (skipCard) excludedWords.add(v.word);
           return {
             word: v.word,
             reading: isJapanese ? v.reading : "",
@@ -594,13 +652,13 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
             example_sentence_en: (m?.example_en ?? "").trim(),
             frequency: v.frequency,
             episode_frequency: v.episodeFrequency,
-            _skipCard: Boolean(m?.exclude_from_flashcards) || isNonStandaloneMeaning(meaning),
+            _skipCard: skipCard,
           };
         })
         .filter((v) => v.meaning.length > 0 && !v._skipCard)
         .map(({ _skipCard: _dropped, ...cleanItem }) => cleanItem);
 
-      return { vocab, grammarMap, okBatches, totalBatches: batches.length, firstError };
+      return { vocab, excludedWords, grammarMap, okBatches, totalBatches: batches.length, firstError };
     };
 
     const gatherSeasonDispersion = async (): Promise<{
@@ -675,8 +733,10 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
       | {
           ok: true;
           count: number;
+          cuesCount: number;
           remainingTagged: TaggedVocab[];
           initialVocab: CachedVocabItem[];
+          initialExcludedWords: Set<string>;
           initialGrammar: Map<string, GrammarItem>;
           siblingDocFreq: Map<string, number>;
           sampledSiblingCount: number;
@@ -723,10 +783,14 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
         const top = waitForCompletion ? tagged.slice(0, MOBILE_SYNC_WORD_CAP) : tagged;
         const remainingTagged = waitForCompletion ? tagged.slice(MOBILE_SYNC_WORD_CAP) : [];
 
-        const { vocab: finalVocab, grammarMap, okBatches, totalBatches, firstError } = await translateSlice(
-          top,
-          true,
-        );
+        const {
+          vocab: finalVocab,
+          excludedWords,
+          grammarMap,
+          okBatches,
+          totalBatches,
+          firstError,
+        } = await translateSlice(top, true);
 
         if (totalBatches === 0 || okBatches / totalBatches < 0.8) {
           const suffix = firstError ? `: ${firstError}` : "";
@@ -737,6 +801,19 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
         }
 
         const sentences = buildTopSentences(finalVocab);
+        const translationsByText = buildCueTranslationMap(finalVocab, sentences);
+        const alignedCues: AlignedSubtitleCue[] =
+          rawTimedCues.length > 0
+            ? isJapanese
+              ? await alignJapaneseCues(rawTimedCues, {
+                  translationsByText,
+                  extraExcludedWords: excludedWords,
+                })
+              : alignLatinCues(rawTimedCues, learning.code, {
+                  translationsByText,
+                  extraExcludedWords: excludedWords,
+                })
+            : [];
 
         const { error: cacheErr } = await supabase.from("episode_vocab_cache").upsert(
           {
@@ -745,6 +822,7 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
             vocab: finalVocab,
             grammar: Array.from(grammarMap.values()),
             sentences,
+            cues: alignedCues,
           },
           { onConflict: "episode_id,language" },
         );
@@ -754,13 +832,15 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
 
         await supabase.from("episodes").update({ processing_status: "ready" }).eq("id", episode_id);
         console.log(
-          `Episode ${episode_id} [${learning.code}] done: ${finalVocab.length} vocab (${okBatches}/${totalBatches} batches ok), ${grammarMap.size} grammar, ${sentences.length} sentences`,
+          `Episode ${episode_id} [${learning.code}] done: ${finalVocab.length} vocab (${okBatches}/${totalBatches} batches ok), ${grammarMap.size} grammar, ${sentences.length} sentences, ${alignedCues.length} timed cues`,
         );
         return {
           ok: true,
           count: finalVocab.length,
+          cuesCount: alignedCues.length,
           remainingTagged,
           initialVocab: finalVocab,
+          initialExcludedWords: excludedWords,
           initialGrammar: grammarMap,
           siblingDocFreq,
           sampledSiblingCount,
@@ -823,18 +903,38 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
               for (const [k, g] of tailResult.grammarMap) {
                 if (!mergedGrammar.has(k)) mergedGrammar.set(k, g);
               }
+              const mergedExcluded = new Set<string>([
+                ...outcome.initialExcludedWords,
+                ...tailResult.excludedWords,
+              ]);
+              const mergedSentences = buildTopSentences(mergedVocab);
+              const mergedTranslations = buildCueTranslationMap(mergedVocab, mergedSentences);
+              const enrichedCues: AlignedSubtitleCue[] =
+                rawTimedCues.length > 0
+                  ? isJapanese
+                    ? await alignJapaneseCues(rawTimedCues, {
+                        translationsByText: mergedTranslations,
+                        extraExcludedWords: mergedExcluded,
+                      })
+                    : alignLatinCues(rawTimedCues, learning.code, {
+                        translationsByText: mergedTranslations,
+                        extraExcludedWords: mergedExcluded,
+                      })
+                  : [];
+
               await supabase.from("episode_vocab_cache").upsert(
                 {
                   episode_id,
                   language: learning.code,
                   vocab: mergedVocab,
                   grammar: Array.from(mergedGrammar.values()),
-                  sentences: buildTopSentences(mergedVocab),
+                  sentences: mergedSentences,
+                  cues: enrichedCues,
                 },
                 { onConflict: "episode_id,language" },
               );
               console.log(
-                `Episode ${episode_id} [${learning.code}] background enrichment complete: ${mergedVocab.length} total vocab`,
+                `Episode ${episode_id} [${learning.code}] background enrichment complete: ${mergedVocab.length} total vocab, ${enrichedCues.length} cues`,
               );
             }
           } catch (bgErr) {
@@ -847,7 +947,7 @@ ${JSON.stringify(wordsPayload, null, 2)}`;
         edgeRuntime.waitUntil(tailTask);
       }
 
-      return jsonResponse({ status: "ready", count: outcome.count }, 200);
+      return jsonResponse({ status: "ready", count: outcome.count, cues_count: outcome.cuesCount }, 200);
     }
 
     if (edgeRuntime?.waitUntil) {

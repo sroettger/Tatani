@@ -2,6 +2,7 @@ package app.tatani.android.data.local
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import app.tatani.android.domain.SrsEngine
 
 @Entity(
@@ -90,3 +91,25 @@ data class LibraryEpisodeEntity(
     val episodeTitleEn: String? = null,
     val episodeTitleJp: String? = null,
 )
+
+@Entity(
+    tableName = "episode_cues",
+    primaryKeys = ["episodeId", "learningLanguage", "cueIndex"],
+    indices = [
+        Index(
+            value = ["episodeId", "learningLanguage"],
+            name = "index_episode_cues_ep_lang",
+        ),
+    ],
+)
+data class EpisodeCueEntity(
+    val episodeId: String,
+    val learningLanguage: String,
+    val cueIndex: Int,
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+    @ColumnInfo(defaultValue = "") val translationEn: String = "",
+    @ColumnInfo(defaultValue = "[]") val tokensJson: String = "[]",
+)
+

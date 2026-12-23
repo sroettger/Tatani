@@ -82,6 +82,8 @@ function isPermanentAuthFailure(status: number, bodyText: string): boolean {
   return false;
 }
 
+let cachedWorkingGeminiModel: string | null = null;
+
 export async function callAiChatCompletions(
   payload: Record<string, unknown>,
   explicitApiKey?: string,
@@ -92,13 +94,20 @@ export async function callAiChatCompletions(
   const primaryModel = resolveAiModel(typeof payload.model === "string" ? payload.model : undefined);
   const isGeminiEndpoint = endpoint.includes("generativelanguage.googleapis.com");
   const hasExplicitModelEnv = Boolean(Deno.env.get("AI_MODEL")?.trim());
+  const useWarmModelCache = fetchImpl === fetch && isGeminiEndpoint && !hasExplicitModelEnv;
 
   const sanitizedTools =
     isGeminiEndpoint && payload.tools ? sanitizeToolsForGemini(payload.tools) : payload.tools;
 
   const candidateModels =
     isGeminiEndpoint && !hasExplicitModelEnv
-      ? Array.from(new Set([primaryModel, ...GEMINI_FALLBACK_MODELS]))
+      ? Array.from(
+          new Set([
+            ...(useWarmModelCache && cachedWorkingGeminiModel ? [cachedWorkingGeminiModel] : []),
+            primaryModel,
+            ...GEMINI_FALLBACK_MODELS,
+          ]),
+        )
       : [primaryModel];
 
   let lastResponse: Response | null = null;
@@ -121,7 +130,13 @@ export async function callAiChatCompletions(
       body: JSON.stringify(body),
     });
 
-    if (resp.ok || i === candidateModels.length - 1) {
+    if (resp.ok) {
+      if (useWarmModelCache) {
+        cachedWorkingGeminiModel = model;
+      }
+      return resp;
+    }
+    if (i === candidateModels.length - 1) {
       return resp;
     }
 

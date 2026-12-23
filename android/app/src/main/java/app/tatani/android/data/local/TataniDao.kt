@@ -118,4 +118,52 @@ interface TataniDao {
 
     @Query("DELETE FROM library_episodes")
     suspend fun clearAllEpisodes()
+
+    @Query(
+        """
+        SELECT * FROM episode_cues
+        WHERE episodeId = :episodeId AND learningLanguage = :lang
+        ORDER BY cueIndex ASC
+        """
+    )
+    fun observeEpisodeCues(episodeId: String, lang: String): Flow<List<EpisodeCueEntity>>
+
+    @Query(
+        """
+        SELECT * FROM episode_cues
+        WHERE episodeId = :episodeId AND learningLanguage = :lang
+        ORDER BY cueIndex ASC
+        """
+    )
+    suspend fun getEpisodeCuesSnapshot(episodeId: String, lang: String): List<EpisodeCueEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM episode_cues
+        WHERE episodeId = :episodeId AND learningLanguage = :lang
+        """
+    )
+    suspend fun countEpisodeCues(episodeId: String, lang: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEpisodeCues(cues: List<EpisodeCueEntity>)
+
+    @Query("DELETE FROM episode_cues WHERE episodeId = :episodeId AND learningLanguage = :lang")
+    suspend fun deleteEpisodeCues(episodeId: String, lang: String)
+
+    @Transaction
+    suspend fun replaceEpisodeCues(
+        episodeId: String,
+        lang: String,
+        cues: List<EpisodeCueEntity>,
+    ) {
+        deleteEpisodeCues(episodeId, lang)
+        if (cues.isNotEmpty()) {
+            upsertEpisodeCues(cues)
+        }
+    }
+
+    @Query("DELETE FROM episode_cues")
+    suspend fun clearAllCues()
 }
+

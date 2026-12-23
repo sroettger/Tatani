@@ -76,6 +76,8 @@
           <li>Account credentials (email address and authentication identifier via Supabase Auth).</li>
           <li>Vocabulary study state, spaced-repetition intervals, quiz history, and selected anime library entries.</li>
           <li>Optional push notification device tokens if flashcard reminders are explicitly enabled.</li>
+          <li>Optional Push-to-Talk voice questions (<code>RECORD_AUDIO</code>): audio is processed ephemerally via Android's speech recognizer only while you actively tap the Ask button in Watch Companion Mode; raw audio is never stored by Tatani.</li>
+          <li>Local Wi-Fi device discovery (<code>_googlecast._tcp</code>): used solely on your local network to sync subtitle timing with your Chromecast device; LAN device addresses are never uploaded to external servers.</li>
         </ul>
       </section>
 

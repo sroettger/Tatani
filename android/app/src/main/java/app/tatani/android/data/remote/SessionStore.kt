@@ -85,6 +85,12 @@ private class InMemorySessionBacking : SessionBacking {
     }
 }
 
+data class SavedCastDevice(
+    val host: String,
+    val port: Int = 8009,
+    val name: String,
+)
+
 class SessionStore private constructor(
     private val backing: SessionBacking,
 ) {
@@ -107,6 +113,11 @@ class SessionStore private constructor(
         backing.getInt("booster_interval_minutes", 60).coerceIn(15, 240)
     )
     val boosterIntervalMinutes: StateFlow<Int> = _boosterIntervalMinutes.asStateFlow()
+
+    private val _watchMaturityDays = MutableStateFlow(
+        backing.getInt("watch_maturity_days", 14).coerceIn(0, 365)
+    )
+    val watchMaturityDays: StateFlow<Int> = _watchMaturityDays.asStateFlow()
 
     private fun loadFromBacking(): AuthSession? {
         val uid = backing.getString("user_id", null) ?: return null
@@ -157,6 +168,54 @@ class SessionStore private constructor(
     }
 
     @Synchronized
+    fun setWatchMaturityDays(days: Int) {
+        val clamped = days.coerceIn(0, 365)
+        backing.edit { putInt("watch_maturity_days", clamped) }
+        _watchMaturityDays.value = clamped
+    }
+
+    @Synchronized
+    fun getSubtitleOffsetMs(scopeKey: String): Long {
+        if (scopeKey.isBlank()) return 0L
+        return backing.getLong("watch_offset_ms:$scopeKey", 0L).coerceIn(-600_000L, 600_000L)
+    }
+
+    @Synchronized
+    fun setSubtitleOffsetMs(scopeKey: String, offsetMs: Long) {
+        if (scopeKey.isBlank()) return
+        val clamped = offsetMs.coerceIn(-600_000L, 600_000L)
+        backing.edit {
+            if (clamped == 0L) remove("watch_offset_ms:$scopeKey")
+            else putLong("watch_offset_ms:$scopeKey", clamped)
+        }
+    }
+
+    @Synchronized
+    fun getLastCastDevice(): SavedCastDevice? {
+        val host = backing.getString("watch_cast_host", null)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val port = backing.getInt("watch_cast_port", 8009).coerceIn(1, 65535)
+        val name = backing.getString("watch_cast_name", null)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: host
+        return SavedCastDevice(host = host, port = port, name = name)
+    }
+
+    @Synchronized
+    fun saveLastCastDevice(device: SavedCastDevice?) {
+        backing.edit {
+            if (device == null || device.host.isBlank()) {
+                remove("watch_cast_host")
+                remove("watch_cast_port")
+                remove("watch_cast_name")
+            } else {
+                putString("watch_cast_host", device.host.trim())
+                putInt("watch_cast_port", device.port.coerceIn(1, 65535))
+                putString("watch_cast_name", device.name.trim().ifEmpty { device.host.trim() })
+            }
+        }
+    }
+
+    @Synchronized
     fun savePkceVerifier(verifier: String) {
         backing.edit { putString("pkce_code_verifier", verifier) }
     }
@@ -193,3 +252,4 @@ class SessionStore private constructor(
         }
     }
 }
+

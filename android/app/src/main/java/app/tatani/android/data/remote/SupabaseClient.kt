@@ -2,12 +2,16 @@ package app.tatani.android.data.remote
 
 import app.tatani.android.BuildConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -1011,7 +1015,162 @@ class SupabaseClient(
             }
         }
 
+    suspend fun fetchEpisodeCues(episodeId: String, lang: String): List<AlignedCueDto> =
+        withContext(Dispatchers.IO) {
+            if (episodeId.isBlank()) return@withContext emptyList()
+            val url = "$baseUrl/rest/v1/episode_vocab_cache".toHttpUrl().newBuilder()
+                .addQueryParameter("episode_id", "eq.$episodeId")
+                .addQueryParameter("language", "eq.$lang")
+                .addQueryParameter("select", "episode_id,cues")
+                .addQueryParameter("limit", "1")
+                .build()
+            executeAuthenticated { token ->
+                Request.Builder()
+                    .url(url)
+                    .header("apikey", anonKey)
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                    .build()
+            }.use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    throw IOException("Episode cues fetch failed (${resp.code}): ${raw.take(180)}")
+                }
+                json.decodeFromString<List<EpisodeCuesCacheDto>>(raw)
+                    .firstOrNull()
+                    ?.cues
+                    .orEmpty()
+            }
+        }
+
+    /**
+     * Backfills timed cues for an already-processed episode (0 Gemini AI calls on the server when
+     * `vocab` is already cached) or replaces cues using an explicit `.srt` / `.ass` [subtitleText].
+     */
+    suspend fun backfillOrReplaceEpisodeCues(
+        episodeId: String,
+        subtitleText: String? = null,
+        forceReplace: Boolean = false,
+    ): Result<List<AlignedCueDto>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val resolvedSubtitles = subtitleText?.trimStart('\uFEFF')?.trim()?.takeIf { it.isNotBlank() }
+                    ?: run {
+                        val fetchPayload = buildJsonObject { put("episode_id", episodeId) }.toString()
+                        executeAuthenticated { token ->
+                            Request.Builder()
+                                .url("$baseUrl/functions/v1/fetch-subtitles")
+                                .header("apikey", anonKey)
+                                .header("Authorization", "Bearer $token")
+                                .post(fetchPayload.toRequestBody(jsonMedia))
+                                .build()
+                        }.use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            val parsed = runCatching {
+                                json.decodeFromString<FetchSubtitlesResponseDto>(raw)
+                            }.getOrNull()
+                            if (!resp.isSuccessful || parsed?.found != true || parsed.content.isNullOrBlank()) {
+                                error(parsed?.error ?: "Couldn't auto-fetch timed subtitles — import a .srt / .ass file.")
+                            }
+                            parsed.content
+                        }
+                    }
+
+                val procPayload = buildJsonObject {
+                    put("episode_id", episodeId)
+                    put("subtitle_text", resolvedSubtitles)
+                    if (forceReplace) {
+                        put("force_cues_replace", true)
+                    }
+                }.toString()
+
+                val directCues = executeAuthenticated { token ->
+                    Request.Builder()
+                        .url("$baseUrl/functions/v1/process-episode")
+                        .header("apikey", anonKey)
+                        .header("Authorization", "Bearer $token")
+                        .post(procPayload.toRequestBody(jsonMedia))
+                        .build()
+                }.use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    val parsed = runCatching {
+                        json.decodeFromString<ProcessEpisodeResponseDto>(raw)
+                    }.getOrNull()
+                    if (!resp.isSuccessful) {
+                        error(parsed?.error ?: "Timeline sync failed (${resp.code})")
+                    }
+                    parsed?.cues.orEmpty()
+                }
+
+                if (directCues.isNotEmpty()) {
+                    directCues
+                } else {
+                    val lang = sessionStore.session.value?.learningLanguage ?: "ja"
+                    fetchEpisodeCues(episodeId, lang)
+                }
+            }
+        }
+
+    /**
+     * Warms TLS, HTTP/2 connection pool, and the `watch-explain` Edge isolate on Watch Companion entry
+     * so tapping Explain starts streaming tokens immediately.
+     */
+    suspend fun prewarmWatchExplain() = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/functions/v1/watch-explain")
+                .header("apikey", anonKey)
+                .method("OPTIONS", null)
+                .build()
+            http.newCall(req).execute().close()
+        }
+    }
+
+    fun streamWatchExplain(request: WatchExplainRequestDto): Flow<String> = flow {
+        val payload = json.encodeToString(request)
+        val resp = executeAuthenticated { token ->
+            Request.Builder()
+                .url("$baseUrl/functions/v1/watch-explain")
+                .header("apikey", anonKey)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "text/event-stream")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+        }
+        resp.use { r ->
+            if (!r.isSuccessful) {
+                val rawErr = r.body?.string().orEmpty()
+                val errMsg = runCatching {
+                    json.parseToJsonElement(rawErr).jsonObject["error"]?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                throw IOException(errMsg ?: "Explain failed (${r.code})")
+            }
+            val source = r.body?.source() ?: return@use
+            while (!source.exhausted()) {
+                val line = source.readUtf8Line() ?: break
+                val trimmed = line.trim()
+                if (!trimmed.startsWith("data:")) continue
+                val data = trimmed.removePrefix("data:").trim()
+                if (data.isEmpty() || data == "[DONE]") continue
+                val delta = extractSseDeltaContent(data)
+                if (!delta.isNullOrEmpty()) {
+                    emit(delta)
+                }
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    internal fun extractSseDeltaContent(dataJson: String): String? = runCatching {
+        val root = json.parseToJsonElement(dataJson).jsonObject
+        val choices = root["choices"]?.jsonArray ?: return@runCatching null
+        val first = choices.firstOrNull()?.jsonObject ?: return@runCatching null
+        val delta = first["delta"]?.jsonObject
+        delta?.get("content")?.jsonPrimitive?.contentOrNull
+            ?: first["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+    }.getOrNull()
+
     companion object {
         const val PAGE_SIZE = 1000
     }
 }
+

@@ -445,3 +445,112 @@ export async function extractWordSetFromSubtitles(text: string): Promise<Set<str
   const entries = await extractVocabFromSubtitles(text);
   return new Set(entries.map((e) => e.word));
 }
+
+export type CueTokenSpan = {
+  /** UTF-16 code unit start offset inside `cue.t` (matches JS & Kotlin `String` indices 1:1). */
+  o: number;
+  /** UTF-16 code unit length inside `cue.t`. */
+  l: number;
+  /** Canonical dictionary word matching `vocab[].word` / Room `WordCardEntity.word`. */
+  w: string;
+  /** Optional Hiragana reading of the conjugated surface span for accurate inline furigana. */
+  r?: string;
+};
+
+export type AlignedSubtitleCue = {
+  i: number;
+  s: number;
+  e: number;
+  t: string;
+  en?: string;
+  k: CueTokenSpan[];
+};
+
+const HAS_KANJI_RE = /[\u3400-\u4DBF\u4E00-\u9FFF々]/;
+
+export function alignJapaneseCuesWithTokenizer(
+  tokenizer: JapaneseTokenizer,
+  cues: ReadonlyArray<{ start_ms: number; end_ms: number; text: string }>,
+  options?: {
+    translationsByText?: ReadonlyMap<string, string>;
+    extraExcludedWords?: ReadonlySet<string>;
+  },
+): AlignedSubtitleCue[] {
+  if (cues.length === 0) return [];
+
+  const tokenizedCues: Token[][] = cues.map((cue) => {
+    try {
+      return mergeAdjacentKatakanaTokens(tokenizer.tokenize(cue.text));
+    } catch {
+      return [];
+    }
+  });
+
+  const coinedNames = detectCoinedCharacterNames(tokenizedCues);
+  const excluded = options?.extraExcludedWords;
+  const translations = options?.translationsByText;
+
+  return cues.map((cue, idx) => {
+    const tokens = tokenizedCues[idx];
+    const spans: CueTokenSpan[] = [];
+    let cursor = 0;
+
+    for (const t of tokens) {
+      const surface = t.surface_form;
+      if (!surface) continue;
+      const foundAt = cue.text.indexOf(surface, cursor);
+      if (foundAt === -1) continue;
+      cursor = foundAt + surface.length;
+
+      const word = canonicalWord(t);
+      if (!isEligibleBaseToken(t, word)) continue;
+      if (coinedNames.has(word)) continue;
+      if (excluded?.has(word)) continue;
+
+      const surfaceReading = t.reading ? katakanaToHiragana(t.reading) : "";
+      const includeFurigana =
+        surfaceReading.length > 0 &&
+        surfaceReading !== surface &&
+        HAS_KANJI_RE.test(surface);
+
+      spans.push(
+        includeFurigana
+          ? { o: foundAt, l: surface.length, w: word, r: surfaceReading }
+          : { o: foundAt, l: surface.length, w: word },
+      );
+    }
+
+    let en = translations?.get(cue.text);
+    if (!en && cue.text.includes("\n")) {
+      const partTranslations = cue.text
+        .split("\n")
+        .map((line) => translations?.get(line.trim()) ?? "")
+        .filter((s) => s.length > 0);
+      if (partTranslations.length > 0) {
+        en = partTranslations.join(" / ");
+      }
+    }
+
+    return {
+      i: idx,
+      s: cue.start_ms,
+      e: cue.end_ms,
+      t: cue.text,
+      ...(en ? { en } : {}),
+      k: spans,
+    };
+  });
+}
+
+export async function alignJapaneseCues(
+  cues: ReadonlyArray<{ start_ms: number; end_ms: number; text: string }>,
+  options?: {
+    translationsByText?: ReadonlyMap<string, string>;
+    extraExcludedWords?: ReadonlySet<string>;
+  },
+): Promise<AlignedSubtitleCue[]> {
+  if (cues.length === 0) return [];
+  const tokenizer = await getTokenizer();
+  return alignJapaneseCuesWithTokenizer(tokenizer, cues, options);
+}
+

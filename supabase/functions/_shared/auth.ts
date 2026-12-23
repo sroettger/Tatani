@@ -56,7 +56,7 @@ export interface AuthUser {
 
 export async function requireAuthUser(
   req: Request,
-  options?: { allowClaimsFallback?: boolean },
+  options?: { allowClaimsFallback?: boolean; preferFastClaims?: boolean },
 ): Promise<AuthUser | Response> {
   const jwt = extractBearerToken(req);
   if (!jwt) {
@@ -71,6 +71,34 @@ export async function requireAuthUser(
     return jsonResponse({ error: "Server configuration error" }, 500);
   }
 
+  const verifyViaClaims = async (): Promise<AuthUser | null> => {
+    try {
+      const { data: claimsData, error: claimsErr } = await userClient.auth.getClaims(jwt);
+      const claims = claimsData?.claims as Record<string, unknown> | undefined;
+      if (
+        !claimsErr &&
+        claims &&
+        claims.role === "authenticated" &&
+        typeof claims.sub === "string" &&
+        UUID_RE.test(claims.sub) &&
+        (typeof claims.exp !== "number" || claims.exp * 1000 > Date.now())
+      ) {
+        return {
+          userId: claims.sub,
+          email: typeof claims.email === "string" ? claims.email : null,
+        };
+      }
+    } catch {
+      // Fallback to getUser if asymmetric JWKS claims verification is unavailable
+    }
+    return null;
+  };
+
+  if (options?.preferFastClaims) {
+    const fastUser = await verifyViaClaims();
+    if (fastUser) return fastUser;
+  }
+
   const { data: userData, error: userErr } = await userClient.auth.getUser(jwt);
   if (!userErr && userData?.user?.id && UUID_RE.test(userData.user.id)) {
     return {
@@ -81,23 +109,11 @@ export async function requireAuthUser(
 
   const allowFallback = options?.allowClaimsFallback ?? true;
   const errStatus = (userErr as { status?: number } | null)?.status;
-  if (allowFallback && errStatus !== 401 && errStatus !== 403) {
-    const { data: claimsData, error: claimsErr } = await userClient.auth.getClaims(jwt);
-    const claims = claimsData?.claims as Record<string, unknown> | undefined;
-    if (
-      !claimsErr &&
-      claims &&
-      claims.role === "authenticated" &&
-      typeof claims.sub === "string" &&
-      UUID_RE.test(claims.sub) &&
-      (typeof claims.exp !== "number" || claims.exp * 1000 > Date.now())
-    ) {
-      return {
-        userId: claims.sub,
-        email: typeof claims.email === "string" ? claims.email : null,
-      };
-    }
+  if (!options?.preferFastClaims && allowFallback && errStatus !== 401 && errStatus !== 403) {
+    const fallbackUser = await verifyViaClaims();
+    if (fallbackUser) return fallbackUser;
   }
 
   return jsonResponse({ error: "Unauthorized" }, 401);
 }
+

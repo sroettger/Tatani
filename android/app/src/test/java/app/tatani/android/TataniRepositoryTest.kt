@@ -1,6 +1,7 @@
 package app.tatani.android
 
 import app.tatani.android.data.TataniRepository
+import app.tatani.android.data.local.EpisodeCueEntity
 import app.tatani.android.data.local.LibraryEpisodeEntity
 import app.tatani.android.data.local.OutboxMutationEntity
 import app.tatani.android.data.local.TataniDao
@@ -38,6 +39,7 @@ private class FakeTataniDao : TataniDao {
     private val cardsState = MutableStateFlow<Map<Pair<String, String>, WordCardEntity>>(emptyMap())
     private val outboxState = MutableStateFlow<Map<Triple<String, String, String>, OutboxMutationEntity>>(emptyMap())
     private val episodesState = MutableStateFlow<Map<Pair<String, String>, LibraryEpisodeEntity>>(emptyMap())
+    private val cuesState = MutableStateFlow<Map<Triple<String, String, Int>, EpisodeCueEntity>>(emptyMap())
     private val lock = Any()
 
     override fun observeDeckCards(lang: String): Flow<List<WordCardEntity>> =
@@ -171,6 +173,45 @@ private class FakeTataniDao : TataniDao {
 
     override suspend fun clearAllEpisodes() {
         synchronized(lock) { episodesState.value = emptyMap() }
+    }
+
+    override fun observeEpisodeCues(episodeId: String, lang: String): Flow<List<EpisodeCueEntity>> =
+        cuesState.map { map ->
+            map.values
+                .filter { it.episodeId == episodeId && it.learningLanguage == lang }
+                .sortedBy { it.cueIndex }
+        }
+
+    override suspend fun getEpisodeCuesSnapshot(episodeId: String, lang: String): List<EpisodeCueEntity> =
+        synchronized(lock) {
+            cuesState.value.values
+                .filter { it.episodeId == episodeId && it.learningLanguage == lang }
+                .sortedBy { it.cueIndex }
+        }
+
+    override suspend fun countEpisodeCues(episodeId: String, lang: String): Int =
+        synchronized(lock) {
+            cuesState.value.values.count { it.episodeId == episodeId && it.learningLanguage == lang }
+        }
+
+    override suspend fun upsertEpisodeCues(cues: List<EpisodeCueEntity>) {
+        synchronized(lock) {
+            val next = cuesState.value.toMutableMap()
+            for (c in cues) {
+                next[Triple(c.episodeId, c.learningLanguage, c.cueIndex)] = c
+            }
+            cuesState.value = next
+        }
+    }
+
+    override suspend fun deleteEpisodeCues(episodeId: String, lang: String) {
+        synchronized(lock) {
+            cuesState.value = cuesState.value.filterKeys { (ep, l, _) -> !(ep == episodeId && l == lang) }
+        }
+    }
+
+    override suspend fun clearAllCues() {
+        synchronized(lock) { cuesState.value = emptyMap() }
     }
 }
 
@@ -717,4 +758,48 @@ class TataniRepositoryTest {
         assertEquals(2, epSummary.knownWords)
         assertEquals(0, epSummary.unlearnedWords)
     }
+
+    @Test
+    fun `markForgotInWatchOptimistic moves prior-known or mature cards straight into 4h SRS consolidation with undo`() = runTest {
+        val dao = FakeTataniDao()
+        val store = SessionStore.inMemory(activeSession())
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain -> jsonResponse(chain.request(), 200, "[]") }
+            .build()
+        val repo = TataniRepository(dao, store, SupabaseClient(store, "https://example.supabase.co", "anon", http))
+
+        val priorKnown = WordCardEntity(
+            word = "覚悟",
+            learningLanguage = "ja",
+            reading = "かくご",
+            meaning = "resolve",
+            level = "N2",
+            hasServerState = true,
+            state = "known",
+            preference = "study",
+            knownSource = "prior",
+            srsLevel = 0,
+            srsDueAtEpochMs = null,
+        )
+        dao.upsertWordCard(priorKnown)
+
+        val now = 1_735_000_000_000L
+        val prevSnap = repo.markForgotInWatchOptimistic(priorKnown, nowMs = now, autoFlush = false)
+
+        val updated = dao.getWordCard("覚悟", "ja")!!
+        assertEquals("learning", updated.state)
+        assertEquals("learned", updated.knownSource)
+        assertEquals(0, updated.correctStreak)
+        assertEquals(0, updated.srsLevel)
+        assertEquals(now + 4L * 3_600_000L, updated.srsDueAtEpochMs)
+        assertEquals(1, dao.getOutboxMutations("user-a").size)
+
+        // Undo restores prior-known state cleanly
+        repo.restoreSnapshotOptimistic(updated, prevSnap, nowMs = now + 1000L)
+        val restored = dao.getWordCard("覚悟", "ja")!!
+        assertEquals("known", restored.state)
+        assertEquals("prior", restored.knownSource)
+        assertNull(restored.srsDueAtEpochMs)
+    }
 }
+

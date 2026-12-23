@@ -146,7 +146,7 @@ function decodeSubtitleHtmlEntities(s: string): string {
     .replace(/&amp;/gi, "&");
 }
 
-function cleanSingleDialogueLine(rawLine: string): string {
+export function cleanSingleDialogueLine(rawLine: string): string {
   let line = rawLine;
   // Drop ASS vector drawing spans (`{\p1}...{\p0}` or `{\p1}...` to end of line) before stripping `{...}` tags.
   line = line.replace(/\{[^}]*\\p[1-9]\d*[^}]*\}[\s\S]*?(?:\{[^}]*\\p0[^}]*\}|$)/gi, "");
@@ -286,3 +286,223 @@ export function normalizeToCueText(raw: string): string {
   }
   return out.join("\n");
 }
+
+export type ParsedSubtitleCue = {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+};
+
+const SRT_VTT_TIME_RE =
+  /^\s*(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})/;
+
+const ASS_TIME_RE = /^\s*(\d{1,2}):(\d{2}):(\d{2})[.:](\d{1,3})\s*$/;
+
+const ASS_NON_DIALOGUE_STYLE_RE =
+  /^(?:romaji|karaoke|fx|op[-_\s]*romaji|ed[-_\s]*romaji|op[-_\s]*fx|ed[-_\s]*fx)$/i;
+const ASS_NON_DIALOGUE_EFFECT_RE = /^(?:karaoke|fx|template|code)\b/i;
+
+function parseFractionToMs(frac: string): number {
+  if (!frac) return 0;
+  if (frac.length === 1) return Number(frac) * 100;
+  if (frac.length === 2) return Number(frac) * 10;
+  return Number(frac.slice(0, 3));
+}
+
+function parseAssTimestampMs(raw: string): number | null {
+  const m = ASS_TIME_RE.exec(raw);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  const sec = Number(m[3]);
+  const ms = parseFractionToMs(m[4]);
+  if (!Number.isFinite(h) || !Number.isFinite(min) || !Number.isFinite(sec) || !Number.isFinite(ms)) {
+    return null;
+  }
+  return ((h * 3600 + min * 60 + sec) * 1000) + ms;
+}
+
+function parseSrtVttTimingLine(line: string): { startMs: number; endMs: number } | null {
+  const m = SRT_VTT_TIME_RE.exec(line);
+  if (!m) return null;
+  const sh = m[1] ? Number(m[1]) : 0;
+  const sm = Number(m[2]);
+  const ss = Number(m[3]);
+  const sms = parseFractionToMs(m[4]);
+
+  const eh = m[5] ? Number(m[5]) : 0;
+  const em = Number(m[6]);
+  const es = Number(m[7]);
+  const ems = parseFractionToMs(m[8]);
+
+  const startMs = ((sh * 3600 + sm * 60 + ss) * 1000) + sms;
+  const endMs = ((eh * 3600 + em * 60 + es) * 1000) + ems;
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs < startMs) {
+    return null;
+  }
+  return {
+    startMs,
+    endMs: endMs === startMs ? startMs + 400 : endMs,
+  };
+}
+
+/**
+ * Parse raw `.srt`, `.vtt`, or `.ass` / `.ssa` subtitle text into an ordered timeline of
+ * cleaned dialogue cues (`start_ms`, `end_ms`, `text`).
+ *
+ * - Strips ASS tags, vector drawings (`{\p1}...`), ruby `<rt>` annotations, and pure SFX/music lines.
+ * - Deduplicates identical overlapping cues (e.g. multi-layer ASS border/shadow duplicates).
+ * - Merges simultaneous dual-speaker cues starting within 200ms into a single two-line cue.
+ */
+export function parseTimedSubtitleCues(raw: string): ParsedSubtitleCue[] {
+  const text = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (!text.trim()) return [];
+
+  const extracted: ParsedSubtitleCue[] = [];
+  const isAss = /^\s*\[Script Info\]/im.test(text) || /^Dialogue:\s*\d*,/im.test(text);
+
+  if (isAss) {
+    let inEvents = false;
+    let totalFields = 10;
+    let startIdx = 1;
+    let endIdx = 2;
+    let styleIdx = 3;
+    let effectIdx = 8;
+    let textIdx = 9;
+
+    for (const line of text.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (/^\[.*\]$/.test(trimmed)) {
+        inEvents = /^\[Events\]$/i.test(trimmed);
+        continue;
+      }
+      if ((inEvents || !text.includes("[Events]")) && /^Format:/i.test(trimmed)) {
+        const cols = trimmed
+          .slice(trimmed.indexOf(":") + 1)
+          .split(",")
+          .map((c) => c.trim().toLowerCase());
+        if (cols.length >= 4 && cols.includes("start") && cols.includes("end") && cols.includes("text")) {
+          totalFields = cols.length;
+          startIdx = cols.indexOf("start");
+          endIdx = cols.indexOf("end");
+          styleIdx = cols.indexOf("style");
+          effectIdx = cols.indexOf("effect");
+          textIdx = cols.indexOf("text");
+        }
+        continue;
+      }
+      if (!/^Dialogue:/i.test(trimmed)) continue;
+
+      const bodyAfterPrefix = trimmed.slice(trimmed.indexOf(":") + 1);
+      const parts = bodyAfterPrefix.split(",");
+      if (parts.length < totalFields || textIdx < 0) continue;
+
+      const style = styleIdx >= 0 && styleIdx < parts.length ? parts[styleIdx].trim() : "";
+      const effect = effectIdx >= 0 && effectIdx < parts.length ? parts[effectIdx].trim() : "";
+      if (style && ASS_NON_DIALOGUE_STYLE_RE.test(style)) continue;
+      if (effect && ASS_NON_DIALOGUE_EFFECT_RE.test(effect)) continue;
+
+      const startMs = parseAssTimestampMs(parts[startIdx] ?? "");
+      const endMs = parseAssTimestampMs(parts[endIdx] ?? "");
+      if (startMs === null || endMs === null || endMs < startMs) continue;
+
+      const rawText = parts.slice(textIdx).join(",");
+      const cleaned = cleanSingleDialogueLine(rawText);
+      if (!cleaned) continue;
+
+      extracted.push({
+        start_ms: startMs,
+        end_ms: endMs === startMs ? startMs + 400 : endMs,
+        text: cleaned,
+      });
+    }
+  } else {
+    const lines = text.split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const trimmed = lines[i].trim();
+      if (!trimmed) {
+        i++;
+        continue;
+      }
+      if (/^(WEBVTT|NOTE|STYLE|REGION)(\s|$|:)/i.test(trimmed)) {
+        i++;
+        while (i < lines.length && lines[i].trim() !== "") i++;
+        continue;
+      }
+
+      const timing = parseSrtVttTimingLine(trimmed);
+      if (!timing) {
+        i++;
+        continue;
+      }
+
+      i++;
+      const textParts: string[] = [];
+      while (i < lines.length && lines[i].trim() !== "") {
+        // Guard against malformed SRT missing blank line before next sequence + timestamp
+        if (
+          /^\d+$/.test(lines[i].trim()) &&
+          i + 1 < lines.length &&
+          parseSrtVttTimingLine(lines[i + 1]) !== null
+        ) {
+          break;
+        }
+        if (parseSrtVttTimingLine(lines[i]) !== null) {
+          break;
+        }
+        const cleanedLine = cleanSingleDialogueLine(lines[i]);
+        if (cleanedLine) {
+          textParts.push(cleanedLine);
+        }
+        i++;
+      }
+
+      const combined = textParts.join(" ").trim();
+      if (combined) {
+        extracted.push({
+          start_ms: timing.startMs,
+          end_ms: timing.endMs,
+          text: combined,
+        });
+      }
+    }
+  }
+
+  if (extracted.length === 0) return [];
+
+  extracted.sort((a, b) => (a.start_ms !== b.start_ms ? a.start_ms - b.start_ms : a.end_ms - b.end_ms));
+
+  const merged: ParsedSubtitleCue[] = [];
+  for (const cue of extracted) {
+    const prev = merged[merged.length - 1];
+    if (!prev) {
+      merged.push({ ...cue });
+      continue;
+    }
+
+    // 1. Deduplicate identical overlapping or multi-layer ASS shadow lines
+    if (prev.text === cue.text && cue.start_ms <= prev.end_ms + 150) {
+      prev.end_ms = Math.max(prev.end_ms, cue.end_ms);
+      continue;
+    }
+
+    // 2. Merge simultaneous dual-speaker cues starting within 200ms into a two-line block
+    if (
+      cue.start_ms - prev.start_ms <= 200 &&
+      cue.start_ms < prev.end_ms &&
+      !prev.text.includes("\n") &&
+      !prev.text.includes(cue.text)
+    ) {
+      prev.text = `${prev.text}\n${cue.text}`;
+      prev.end_ms = Math.max(prev.end_ms, cue.end_ms);
+      continue;
+    }
+
+    merged.push({ ...cue });
+  }
+
+  return merged;
+}
+

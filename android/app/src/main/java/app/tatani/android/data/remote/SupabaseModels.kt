@@ -144,8 +144,34 @@ data class FetchSubtitlesResponseDto(
 )
 
 @Serializable
+data class CueTokenDto(
+    val o: Int = 0,
+    val l: Int = 0,
+    val w: String = "",
+    val r: String? = null,
+)
+
+@Serializable
+data class AlignedCueDto(
+    val i: Int = 0,
+    val s: Long = 0L,
+    val e: Long = 0L,
+    val t: String = "",
+    val en: String? = null,
+    val k: List<CueTokenDto> = emptyList(),
+)
+
+@Serializable
+data class EpisodeCuesCacheDto(
+    @SerialName("episode_id") val episodeId: String,
+    val cues: List<AlignedCueDto> = emptyList(),
+)
+
+@Serializable
 data class ProcessEpisodeResponseDto(
     val cached: Boolean = false,
+    @SerialName("cues_count") val cuesCount: Int = 0,
+    val cues: List<AlignedCueDto> = emptyList(),
     val error: String? = null,
 )
 
@@ -153,3 +179,30 @@ data class ProcessEpisodeResponseDto(
 data class EpisodeCacheExistsDto(
     @SerialName("episode_id") val episodeId: String,
 )
+
+@Serializable
+data class WatchExplainLineDto(
+    val text: String,
+    @SerialName("is_target") val isTarget: Boolean = false,
+)
+
+@Serializable
+data class WatchExplainUnknownWordDto(
+    val word: String,
+    val reading: String? = null,
+    val meaning: String? = null,
+)
+
+@Serializable
+data class WatchExplainRequestDto(
+    val lines: List<WatchExplainLineDto>,
+    @SerialName("known_words") val knownWords: List<String> = emptyList(),
+    @SerialName("unknown_words") val unknownWords: List<WatchExplainUnknownWordDto> = emptyList(),
+    val question: String? = null,
+    @SerialName("anime_title") val animeTitle: String = "",
+    @SerialName("episode_number") val episodeNumber: Int? = null,
+    @SerialName("learning_language") val learningLanguage: String = "ja",
+    @SerialName("ui_language") val uiLanguage: String = "en",
+    @SerialName("user_level") val userLevel: String = "none",
+)
+

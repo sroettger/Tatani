@@ -12,8 +12,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         WordCardEntity::class,
         OutboxMutationEntity::class,
         LibraryEpisodeEntity::class,
+        EpisodeCueEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class TataniDatabase : RoomDatabase() {
@@ -65,6 +66,29 @@ abstract class TataniDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `episode_cues` (
+                        `episodeId` TEXT NOT NULL,
+                        `learningLanguage` TEXT NOT NULL,
+                        `cueIndex` INTEGER NOT NULL,
+                        `startMs` INTEGER NOT NULL,
+                        `endMs` INTEGER NOT NULL,
+                        `text` TEXT NOT NULL,
+                        `translationEn` TEXT NOT NULL DEFAULT '',
+                        `tokensJson` TEXT NOT NULL DEFAULT '[]',
+                        PRIMARY KEY(`episodeId`, `learningLanguage`, `cueIndex`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_episode_cues_ep_lang` ON `episode_cues` (`episodeId`, `learningLanguage`)"
+                )
+            }
+        }
+
         @Volatile
         private var instance: TataniDatabase? = null
 
@@ -74,7 +98,8 @@ abstract class TataniDatabase : RoomDatabase() {
                     context.applicationContext,
                     TataniDatabase::class.java,
                     "tatani_local.db"
-                ).addMigrations(MIGRATION_1_2).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
             }
     }
 }
+

@@ -1,7 +1,7 @@
 // Vocabulary extraction for space-separated languages (Spanish, French, German).
 // No morphological analyzer: we tokenize on word boundaries, drop function words,
 // and let the AI supply the dictionary form + meaning later in the pipeline.
-import type { VocabEntry } from "./tokenize-jp.ts";
+import type { AlignedSubtitleCue, CueTokenSpan, VocabEntry } from "./tokenize-jp.ts";
 
 const STOPWORDS: Record<string, Set<string>> = {
   es: new Set("el la los las un una unos unas de del a al y o u que qué en con por para se su sus mi mis tu tus lo le les me te nos os es son era eran ser soy eres estoy está están este esta esto esos esas ese esa no sí ni pero si ya muy más menos como cuando donde quien porque he has ha hemos han hay fue fui era voy va van vamos".split(/\s+/)),
@@ -99,3 +99,56 @@ export function extractVocabLatin(text: string, lang: string): VocabEntry[] {
 export function extractWordSetLatin(text: string, lang: string): Set<string> {
   return new Set(extractVocabLatin(text, lang).map((e) => e.word));
 }
+
+export function alignLatinCues(
+  cues: ReadonlyArray<{ start_ms: number; end_ms: number; text: string }>,
+  lang: string,
+  options?: {
+    translationsByText?: ReadonlyMap<string, string>;
+    extraExcludedWords?: ReadonlySet<string>;
+  },
+): AlignedSubtitleCue[] {
+  if (cues.length === 0) return [];
+  const stop = STOPWORDS[lang] ?? new Set<string>();
+  const vocabEntries = extractVocabLatin(cues.map((c) => c.text).join("\n"), lang);
+  const canonicalByLower = new Map<string, string>();
+  for (const entry of vocabEntries) {
+    canonicalByLower.set(entry.word.toLocaleLowerCase(lang), entry.word);
+  }
+
+  const excluded = options?.extraExcludedWords;
+  const translations = options?.translationsByText;
+
+  return cues.map((cue, idx) => {
+    const spans: CueTokenSpan[] = [];
+    WORD_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = WORD_RE.exec(cue.text)) !== null) {
+      const raw = m[0];
+      const leadTrim = raw.length - raw.replace(/^['’-]+/, "").length;
+      const token = raw.replace(/^['’-]+|['’-]+$/g, "");
+      if (token.length < 2) continue;
+      const key = token.toLocaleLowerCase(lang);
+      if (stop.has(key) || /^\d+$/.test(key)) continue;
+      const canonical = canonicalByLower.get(key);
+      if (!canonical) continue;
+      if (excluded?.has(canonical)) continue;
+      spans.push({
+        o: m.index + leadTrim,
+        l: token.length,
+        w: canonical,
+      });
+    }
+
+    const en = translations?.get(cue.text);
+    return {
+      i: idx,
+      s: cue.start_ms,
+      e: cue.end_ms,
+      t: cue.text,
+      ...(en ? { en } : {}),
+      k: spans,
+    };
+  });
+}
+

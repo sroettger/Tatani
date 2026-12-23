@@ -39,3 +39,7 @@ verify_jwt = false
 [functions.delete-account]
 verify_jwt = false
 
+[functions.watch-explain]
+verify_jwt = false
+
+

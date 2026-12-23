@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Cast
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Notifications
@@ -94,6 +95,7 @@ fun LibraryScreen(
     viewModel: TataniViewModel,
     onBackToSprint: () -> Unit,
     onOpenEpisode: (String) -> Unit,
+    onOpenWatch: (String) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val episodes by viewModel.libraryEpisodes.collectAsState()
@@ -480,6 +482,11 @@ fun LibraryScreen(
                                                     ep = ep,
                                                     isProcessing = ep.episodeId in processingIds,
                                                     onClick = { onOpenEpisode(ep.episodeId) },
+                                                    onWatchClick = if (ep.processingStatus == "ready") {
+                                                        { onOpenWatch(ep.episodeId) }
+                                                    } else {
+                                                        null
+                                                    },
                                                 )
                                             }
                                         }
@@ -917,6 +924,7 @@ private fun EpisodeRowItem(
     ep: LibraryEpisodeEntity,
     isProcessing: Boolean,
     onClick: () -> Unit,
+    onWatchClick: (() -> Unit)? = null,
 ) {
     val isPlaceholder = ep.episodeId.startsWith("placeholder:")
     val isFailed = ep.processingStatus == "error" || ep.processingStatus == "failed"
@@ -975,16 +983,34 @@ private fun EpisodeRowItem(
                     )
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = badgeBg,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = badgeFg,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                    )
+                    if (onWatchClick != null) {
+                        IconButton(
+                            onClick = onWatchClick,
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Cast,
+                                contentDescription = "Open Live Watch Companion",
+                                tint = if (isWatchReady) JadeSuccess else AmberAccent,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = badgeBg,
+                    ) {
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = badgeFg,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
 

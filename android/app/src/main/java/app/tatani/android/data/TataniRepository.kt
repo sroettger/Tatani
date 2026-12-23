@@ -1,14 +1,18 @@
 package app.tatani.android.data
 
+import app.tatani.android.data.local.EpisodeCueEntity
 import app.tatani.android.data.local.LibraryEpisodeEntity
 import app.tatani.android.data.local.OutboxMutationEntity
 import app.tatani.android.data.local.TataniDao
 import app.tatani.android.data.local.WordCardEntity
+import app.tatani.android.data.remote.AlignedCueDto
 import app.tatani.android.data.remote.AnimeSearchResultDto
+import app.tatani.android.data.remote.CueTokenDto
 import app.tatani.android.data.remote.SessionStore
 import app.tatani.android.data.remote.SupabaseClient
 import app.tatani.android.data.remote.UserWordStateDto
 import app.tatani.android.domain.SrsEngine
+import app.tatani.android.watch.SubtitleCueParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -66,10 +70,20 @@ class TataniRepository(
     fun observeLibraryEpisodes(lang: String): Flow<List<LibraryEpisodeEntity>> =
         dao.observeLibraryEpisodes(lang)
 
+    fun observeEpisodeCues(episodeId: String, lang: String): Flow<List<EpisodeCueEntity>> =
+        dao.observeEpisodeCues(episodeId, lang)
+
     fun decodeContexts(card: WordCardEntity): List<SrsEngine.EpisodeContext> {
         if (card.contextsJson.isBlank() || card.contextsJson == "[]") return emptyList()
         return runCatching {
             supabase.json.decodeFromString<List<SrsEngine.EpisodeContext>>(card.contextsJson)
+        }.getOrDefault(emptyList())
+    }
+
+    fun decodeCueTokens(cue: EpisodeCueEntity): List<CueTokenDto> {
+        if (cue.tokensJson.isBlank() || cue.tokensJson == "[]") return emptyList()
+        return runCatching {
+            supabase.json.decodeFromString<List<CueTokenDto>>(cue.tokensJson)
         }.getOrDefault(emptyList())
     }
 
@@ -90,6 +104,36 @@ class TataniRepository(
             level = card.level,
             remembered = remembered,
             nowMs = nowMs,
+        )
+        persistSnapshotOptimistic(card, next, nowMs, autoFlush = autoFlush)
+        return previous
+    }
+
+    /**
+     * Re-queues any word missed during Live Watch Companion (including words previously marked
+     * `prior` known or untouched below-level words) straight into active 4-hour SRS consolidation.
+     */
+    suspend fun markForgotInWatchOptimistic(
+        card: WordCardEntity,
+        nowMs: Long = System.currentTimeMillis(),
+        autoFlush: Boolean = true,
+    ): SrsEngine.SrsSnapshot {
+        val previous = card.toSrsSnapshot()
+        val nowIso = Instant.ofEpochMilli(nowMs).toString()
+        val consolidationMs = SrsEngine.INITIAL_CONSOLIDATION_HOURS * 3_600_000L
+        val next = SrsEngine.SrsSnapshot(
+            word = card.word,
+            reading = card.reading,
+            level = card.level,
+            state = "learning",
+            preference = "study",
+            knownSource = "learned",
+            correctStreak = 0,
+            srsLevel = 0,
+            srsDueAtEpochMs = nowMs + consolidationMs,
+            lastReviewedAtIso = nowIso,
+            markedKnownAtIso = card.markedKnownAtIso ?: nowIso,
+            hasServerState = true,
         )
         persistSnapshotOptimistic(card, next, nowMs, autoFlush = autoFlush)
         return previous
@@ -752,11 +796,122 @@ class TataniRepository(
     }
 
     suspend fun processEpisodeManualAndSync(episodeId: String, subtitleText: String): Result<Unit> {
+        // Also parse timed cues locally right away so Watch Companion is ready immediately
+        runCatching { persistLocalSubtitleCues(episodeId, subtitleText) }
         val res = supabase.processEpisodeWithSubtitleText(episodeId, subtitleText)
         if (res.isSuccess) {
             syncAllFromServer()
+            runCatching { ensureEpisodeCuesLoaded(episodeId, forceRefresh = true) }
         }
         return res
+    }
+
+    /**
+     * Ensures timed subtitle cues for [episodeId] are cached in Room `episode_cues`:
+     * 1. Returns immediately (`0 ms`) if already cached locally and `!forceRefresh`.
+     * 2. Fetches `cues` JSONB from `episode_vocab_cache`.
+     * 3. If empty on server (e.g., an episode processed before Watch Companion existed), triggers
+     *    the 0-AI server cue backfill and caches the result in Room.
+     */
+    suspend fun ensureEpisodeCuesLoaded(
+        episodeId: String,
+        forceRefresh: Boolean = false,
+    ): Result<Int> = runCatching {
+        val lang = sessionStore.session.value?.learningLanguage ?: "ja"
+        if (!forceRefresh) {
+            val localCount = dao.countEpisodeCues(episodeId, lang)
+            if (localCount > 0) return@runCatching localCount
+        }
+
+        val remoteCues = runCatching { supabase.fetchEpisodeCues(episodeId, lang) }.getOrDefault(emptyList())
+        if (remoteCues.isNotEmpty()) {
+            saveAlignedCuesToRoom(episodeId, lang, remoteCues)
+            return@runCatching remoteCues.size
+        }
+
+        val backfilled = supabase.backfillOrReplaceEpisodeCues(episodeId).getOrThrow()
+        if (backfilled.isEmpty()) {
+            error("No timed subtitle cues found — import a .srt or .ass file for this episode.")
+        }
+        saveAlignedCuesToRoom(episodeId, lang, backfilled)
+        backfilled.size
+    }
+
+    /**
+     * Parses a user-selected `.srt` / `.ass` / `.vtt` file locally in `<10 ms`, aligns spans against
+     * the local Room deck so Watch Companion works immediately offline, and asynchronously syncs
+     * server `kuromoji` alignment + vocabulary in the background.
+     */
+    suspend fun importLocalSubtitleTimeline(
+        episodeId: String,
+        subtitleText: String,
+    ): Result<Int> = runCatching {
+        val count = persistLocalSubtitleCues(episodeId, subtitleText)
+        if (count == 0) {
+            error("No timed subtitle cues (.srt / .ass / .vtt timestamps) found in the selected file.")
+        }
+        bgScope.launch {
+            supabase.backfillOrReplaceEpisodeCues(
+                episodeId = episodeId,
+                subtitleText = subtitleText,
+                forceReplace = true,
+            ).onSuccess { serverCues ->
+                val lang = sessionStore.session.value?.learningLanguage ?: "ja"
+                if (serverCues.isNotEmpty()) {
+                    saveAlignedCuesToRoom(episodeId, lang, serverCues)
+                }
+                syncAllFromServer()
+            }
+        }
+        count
+    }
+
+    private suspend fun persistLocalSubtitleCues(
+        episodeId: String,
+        subtitleText: String,
+    ): Int {
+        val lang = sessionStore.session.value?.learningLanguage ?: "ja"
+        val rawCues = SubtitleCueParser.parseTimedSubtitleCues(subtitleText)
+        if (rawCues.isEmpty()) return 0
+
+        val deck = dao.getDeckCardsSnapshot(lang)
+        val translations = HashMap<String, String>()
+        for (card in deck) {
+            for (ctx in decodeContexts(card)) {
+                if (ctx.jp.isNotBlank() && ctx.en.isNotBlank()) {
+                    translations.putIfAbsent(ctx.jp.trim(), ctx.en.trim())
+                }
+            }
+        }
+
+        val aligned = SubtitleCueParser.alignCuesAgainstDeck(
+            cues = rawCues,
+            deckCards = deck,
+            lang = lang,
+            translationsByText = translations,
+        )
+        saveAlignedCuesToRoom(episodeId, lang, aligned)
+        return aligned.size
+    }
+
+    private suspend fun saveAlignedCuesToRoom(
+        episodeId: String,
+        lang: String,
+        cues: List<AlignedCueDto>,
+    ) {
+        val entities = cues.mapIndexed { idx, dto ->
+            EpisodeCueEntity(
+                episodeId = episodeId,
+                learningLanguage = lang,
+                cueIndex = idx,
+                startMs = dto.s,
+                endMs = dto.e,
+                text = dto.t,
+                translationEn = dto.en.orEmpty(),
+                tokensJson = supabase.json.encodeToString(dto.k),
+            )
+        }
+        dao.replaceEpisodeCues(episodeId, lang, entities)
     }
 
     suspend fun deleteAccountDataAndSignOut(): Result<Unit> {
@@ -778,6 +933,7 @@ class TataniRepository(
             flushMutex.withLock {
                 dao.clearAllCards()
                 dao.clearAllEpisodes()
+                dao.clearAllCues()
                 dao.clearUnassignedOutbox()
                 _syncError.value = null
             }

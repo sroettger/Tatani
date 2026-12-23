@@ -44,6 +44,7 @@ import app.tatani.android.ui.screens.EpisodeScreen
 import app.tatani.android.ui.screens.LearnScreen
 import app.tatani.android.ui.screens.LibraryScreen
 import app.tatani.android.ui.screens.SprintScreen
+import app.tatani.android.ui.screens.WatchCompanionScreen
 import app.tatani.android.ui.theme.JadeSuccess
 import app.tatani.android.ui.theme.SumiBackground
 import app.tatani.android.ui.theme.SumiElevated
@@ -186,6 +187,9 @@ class MainActivity : ComponentActivity() {
                                         onOpenEpisode = { epId ->
                                             navController.navigate("episode/${Uri.encode(epId)}")
                                         },
+                                        onOpenWatch = { epId ->
+                                            navController.navigate("watch/${Uri.encode(epId)}")
+                                        },
                                     )
                                 }
                                 composable("episode/{episodeId}") { backStackEntry ->
@@ -197,11 +201,21 @@ class MainActivity : ComponentActivity() {
                                         onStartLearn = { id ->
                                             navController.navigate("learn?episodeId=${Uri.encode(id)}")
                                         },
+                                        onOpenWatchCompanion = { id ->
+                                            navController.navigate("watch/${Uri.encode(id)}")
+                                        },
                                         onGoSprint = {
                                             navController.navigate("sprint") {
                                                 popUpTo("sprint") { inclusive = true }
                                             }
                                         },
+                                    )
+                                }
+                                composable("watch/{episodeId}") { backStackEntry ->
+                                    val epId = backStackEntry.arguments?.getString("episodeId").orEmpty()
+                                    WatchCompanionScreen(
+                                        episodeId = epId,
+                                        onBack = { navController.popBackStack() },
                                     )
                                 }
                             }
@@ -308,6 +322,12 @@ class MainActivity : ComponentActivity() {
             }
             "library" -> pendingDeepRoute = "library"
             "sprint" -> pendingDeepRoute = "sprint"
+            "watch" -> {
+                val epId = uri.getQueryParameter("episodeId")?.takeIf { it.isNotBlank() }
+                if (epId != null) {
+                    pendingDeepRoute = "watch/${Uri.encode(epId)}"
+                }
+            }
         }
     }
 }
