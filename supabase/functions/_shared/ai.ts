@@ -3,20 +3,28 @@
 // with optional AI_BASE_URL / AI_API_KEY / AI_MODEL overrides for any OpenAI-compatible provider.
 
 const DEFAULT_AI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+const GEMINI_MODELS_CATALOG_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100";
 export const DEFAULT_AI_MODEL = "gemini-3.5-flash-lite";
 export const GEMINI_FALLBACK_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
-  "gemini-2.5-flash-lite",
+  "gemini-3.8-flash",
 ] as const;
 
 const DEPRECATED_GEMINI_MODELS = new Set([
   "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
   "gemini-2.5-pro",
   "gemini-3-flash-preview",
   "gemini-2.0-flash",
   "gemini-2.0-flash-lite",
 ]);
+
+function isRetiredLegacyGeminiId(id: string): boolean {
+  const lower = id.toLowerCase();
+  if (DEPRECATED_GEMINI_MODELS.has(lower)) return true;
+  return lower.startsWith("gemini-1.") || lower.startsWith("gemini-2.0") || lower.startsWith("gemini-2.5");
+}
 
 export function getAiApiKey(req?: Request): string {
   const userKey = req?.headers.get("x-gemini-api-key")?.trim();
@@ -32,8 +40,8 @@ export function resolveAiModel(requested?: string): string {
   const override = Deno.env.get("AI_MODEL")?.trim();
   if (override) return override;
   if (!requested) return DEFAULT_AI_MODEL;
-  const stripped = requested.replace(/^google\//i, "").trim();
-  if (!stripped || DEPRECATED_GEMINI_MODELS.has(stripped)) return DEFAULT_AI_MODEL;
+  const stripped = requested.replace(/^google\//i, "").replace(/^models\//i, "").trim();
+  if (!stripped || isRetiredLegacyGeminiId(stripped)) return DEFAULT_AI_MODEL;
   return stripped;
 }
 
@@ -82,6 +90,66 @@ function isPermanentAuthFailure(status: number, bodyText: string): boolean {
   return false;
 }
 
+function rankGeminiChatModel(id: string): number {
+  const lower = id.toLowerCase();
+  const verMatch = lower.match(/^gemini-(\d+)(?:\.(\d+))?/);
+  const major = verMatch ? Number(verMatch[1]) : 0;
+  const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
+  const genScore = major * 100 + minor * 10;
+  const tierScore = lower.includes("flash-lite")
+    ? 45
+    : lower.includes("flash")
+    ? 40
+    : lower.includes("pro")
+    ? 15
+    : 10;
+  return genScore + tierScore;
+}
+
+async function discoverLiveGeminiModel(
+  apiKey: string,
+  excludedIds: Set<string>,
+  fetchImpl: typeof fetch,
+): Promise<string | null> {
+  try {
+    const resp = await fetchImpl(GEMINI_MODELS_CATALOG_URL, {
+      method: "GET",
+      headers: { "x-goog-api-key": apiKey },
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+    };
+    const excludedSubstrings = [
+      "embedding",
+      "imagen",
+      "veo",
+      "-tts",
+      "aqa",
+      "robotics",
+      "computer-use",
+      "image",
+      "live",
+      "transcribe",
+      "decision",
+    ];
+    const candidates: string[] = [];
+    for (const m of data.models ?? []) {
+      const id = (m.name ?? "").replace(/^models\//, "").trim();
+      const lower = id.toLowerCase();
+      if (!lower.startsWith("gemini-") || excludedIds.has(id) || isRetiredLegacyGeminiId(lower)) continue;
+      if (excludedSubstrings.some((tok) => lower.includes(tok))) continue;
+      const methods = m.supportedGenerationMethods ?? [];
+      if (methods.length > 0 && !methods.includes("generateContent")) continue;
+      candidates.push(id);
+    }
+    candidates.sort((a, b) => rankGeminiChatModel(b) - rankGeminiChatModel(a));
+    return candidates[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 let cachedWorkingGeminiModel: string | null = null;
 
 export async function callAiChatCompletions(
@@ -111,6 +179,7 @@ export async function callAiChatCompletions(
       : [primaryModel];
 
   let lastResponse: Response | null = null;
+  let sawNotFound = false;
   for (let i = 0; i < candidateModels.length; i++) {
     const model = candidateModels[i];
     const body: Record<string, unknown> = {
@@ -136,11 +205,9 @@ export async function callAiChatCompletions(
       }
       return resp;
     }
-    if (i === candidateModels.length - 1) {
-      return resp;
-    }
 
     const errText = await resp.text();
+    if (resp.status === 404) sawNotFound = true;
     if (isPermanentAuthFailure(resp.status, errText)) {
       return new Response(errText, {
         status: resp.status,
@@ -150,11 +217,12 @@ export async function callAiChatCompletions(
     }
 
     if (
-      resp.status === 429 ||
-      resp.status === 404 ||
-      resp.status === 403 ||
-      resp.status === 400 ||
-      resp.status >= 500
+      i < candidateModels.length - 1 &&
+      (resp.status === 429 ||
+        resp.status === 404 ||
+        resp.status === 403 ||
+        resp.status === 400 ||
+        resp.status >= 500)
     ) {
       console.warn(
         `Gemini model '${model}' returned ${resp.status} (${extractAiErrorDetail(errText, resp.status)}); falling back to '${candidateModels[i + 1]}'`,
@@ -167,11 +235,33 @@ export async function callAiChatCompletions(
       continue;
     }
 
-    return new Response(errText, {
+    lastResponse = new Response(errText, {
       status: resp.status,
       statusText: resp.statusText,
       headers: resp.headers,
     });
+    break;
+  }
+
+  // Dynamic self-healing fallback: if hardcoded models were retired (404), query live /v1beta/models catalog once
+  if (sawNotFound && isGeminiEndpoint && !hasExplicitModelEnv) {
+    const discovered = await discoverLiveGeminiModel(apiKey, new Set(candidateModels), fetchImpl);
+    if (discovered) {
+      const retryBody: Record<string, unknown> = { ...payload, model: discovered };
+      if (sanitizedTools !== undefined) retryBody.tools = sanitizedTools;
+      const retryResp = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(retryBody),
+      });
+      if (retryResp.ok && useWarmModelCache) {
+        cachedWorkingGeminiModel = discovered;
+      }
+      return retryResp;
+    }
   }
 
   return lastResponse as Response;

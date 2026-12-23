@@ -272,6 +272,11 @@ class TvSyncDspAndProtocolTest {
                                   "supportedGenerationMethods": ["embedContent"]
                                 },
                                 {
+                                  "name": "models/gemini-2.5-flash",
+                                  "displayName": "Gemini 2.5 Flash (Deprecated)",
+                                  "supportedGenerationMethods": ["generateContent"]
+                                },
+                                {
                                   "name": "models/gemini-3.1-pro-preview",
                                   "displayName": "Gemini 3.1 Pro",
                                   "supportedGenerationMethods": ["generateContent"]
@@ -279,6 +284,11 @@ class TvSyncDspAndProtocolTest {
                                 {
                                   "name": "models/gemini-3.5-flash",
                                   "displayName": "Gemini 3.5 Flash",
+                                  "supportedGenerationMethods": ["generateContent"]
+                                },
+                                {
+                                  "name": "models/gemini-3.8-flash",
+                                  "displayName": "Gemini 3.8 Flash",
                                   "supportedGenerationMethods": ["generateContent"]
                                 },
                                 {
@@ -339,7 +349,7 @@ class TvSyncDspAndProtocolTest {
 
         val client = GeminiAudioLockClient(mockHttp)
         val discovered = client.fetchAvailableModels("test-gemini-key").getOrThrow()
-        assertEquals(listOf("gemini-3.5-flash", "gemini-3.1-pro-preview"), discovered.map { it.id })
+        assertEquals(listOf("gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.1-pro-preview"), discovered.map { it.id })
 
         val cues = listOf(
             RawTimedCue(10_000L, 13_000L, "Target translation line one"),
@@ -351,7 +361,7 @@ class TvSyncDspAndProtocolTest {
         var resolvedFallbackModel = ""
         val res = client.matchAudioClipToTimeline(
             apiKey = "test-gemini-key",
-            modelId = "gemini-2.5-flash", // retired -> returns 404 -> auto-discovers gemini-3.5-flash!
+            modelId = "gemini-2.5-flash", // retired -> returns 404 -> auto-discovers gemini-3.8-flash!
             wavBytes = wav,
             cues = cues,
             clipDurationSec = 10.0,
@@ -359,13 +369,13 @@ class TvSyncDspAndProtocolTest {
         )
         assertTrue(res.isSuccess)
         val lock = res.getOrThrow()
-        assertEquals("gemini-3.5-flash", resolvedFallbackModel)
+        assertEquals("gemini-3.8-flash", resolvedFallbackModel)
         assertEquals(2, lock.cueIndex)
         assertEquals(84.6, lock.timestampAtClipEndSec, 0.001)
         assertEquals(0.93, lock.confidence, 0.001)
         assertTrue(capturedBody.contains("audio/wav"))
         assertTrue(capturedBody.contains("[2 | 81.2-85.0] I won't back down now!"))
-        assertTrue(calledUrls.any { it.contains("gemini-3.5-flash:generateContent") })
+        assertTrue(calledUrls.any { it.contains("gemini-3.8-flash:generateContent") })
     }
 
     @Test
@@ -494,5 +504,122 @@ class TvSyncDspAndProtocolTest {
             elapsedSincePrevCandidateMs = 0L,
         )
         assertEquals(TvSyncEngine.PeriodicResyncDecision.KEEP_CURRENT, keepDecision)
+    }
+
+    @Test
+    fun `Smart EN TV overlay hides mature lines, shows pure English on unknown lines, and holds across short known replies without premature CLEAR`() {
+        val primaryCues = listOf(
+            // Cue 0: 04.0s .. 06.0s — all mature -> hidden on TV!
+            app.tatani.android.watch.ScoredCue(
+                cueIndex = 0,
+                startMs = 4_000L,
+                endMs = 6_000L,
+                text = "そろそろ行こう。",
+                translationEn = "",
+                tokens = emptyList(),
+                unknownCount = 0,
+                fragileCount = 0,
+                matureCount = 2,
+            ),
+            // Cue 1: 10.0s .. 11.4s — contains 1 unknown word (覚悟) -> shows pure English on TV!
+            app.tatani.android.watch.ScoredCue(
+                cueIndex = 1,
+                startMs = 10_000L,
+                endMs = 11_400L,
+                text = "もう覚悟は決まっている。",
+                translationEn = "",
+                tokens = emptyList(),
+                unknownCount = 1,
+                fragileCount = 0,
+                matureCount = 1,
+            ),
+            // Cue 2: 11.6s .. 12.1s — short known reply "うん" 200ms later! Must NOT clear Cue 1 early!
+            app.tatani.android.watch.ScoredCue(
+                cueIndex = 2,
+                startMs = 11_600L,
+                endMs = 12_100L,
+                text = "うん。",
+                translationEn = "",
+                tokens = emptyList(),
+                unknownCount = 0,
+                fragileCount = 0,
+                matureCount = 1,
+            ),
+            // Cue 3: 16.0s .. 18.0s — next unknown word line -> Cue 1 clamps right before 16.0s
+            app.tatani.android.watch.ScoredCue(
+                cueIndex = 3,
+                startMs = 16_000L,
+                endMs = 18_000L,
+                text = "裏切りは許さない。",
+                translationEn = "",
+                tokens = emptyList(),
+                unknownCount = 1,
+                fragileCount = 0,
+                matureCount = 1,
+            ),
+        )
+        val alignedEnglish = listOf(
+            RawTimedCue(4_000L, 6_000L, "Let's get going soon."),
+            RawTimedCue(10_050L, 11_450L, "My mind is already made up."),
+            RawTimedCue(11_600L, 12_100L, "Yeah."),
+            RawTimedCue(16_000L, 18_000L, "I won't forgive betrayal."),
+        )
+
+        // 1. Known line at 5.0s -> TV stays completely blank for pure listening
+        assertNull(
+            TvSyncEngine.resolveTvOverlayText(
+                mode = app.tatani.android.tvsync.TvOverlayTrackMode.PRIMARY_AUTO_HIDE,
+                primaryCues = primaryCues,
+                alignedSecondaryCues = alignedEnglish,
+                displayMs = 5_000L,
+                extraHoldMs = 3_000L,
+            )
+        )
+
+        // 2. Unknown line at 10.5s -> TV shows ONLY clean English (not Japanese Kanji!)
+        assertEquals(
+            "My mind is already made up.",
+            TvSyncEngine.resolveTvOverlayText(
+                mode = app.tatani.android.tvsync.TvOverlayTrackMode.PRIMARY_AUTO_HIDE,
+                primaryCues = primaryCues,
+                alignedSecondaryCues = alignedEnglish,
+                displayMs = 10_500L,
+                extraHoldMs = 3_000L,
+            )
+        )
+
+        // 3. At 12.0s & 14.0s (during/after the hidden known reply "うん" at 11.6s) -> STILL held comfortably on TV!
+        assertEquals(
+            "My mind is already made up.",
+            TvSyncEngine.resolveTvOverlayText(
+                mode = app.tatani.android.tvsync.TvOverlayTrackMode.PRIMARY_AUTO_HIDE,
+                primaryCues = primaryCues,
+                alignedSecondaryCues = alignedEnglish,
+                displayMs = 12_000L,
+                extraHoldMs = 3_000L,
+            )
+        )
+        assertEquals(
+            "My mind is already made up.",
+            TvSyncEngine.resolveTvOverlayText(
+                mode = app.tatani.android.tvsync.TvOverlayTrackMode.PRIMARY_AUTO_HIDE,
+                primaryCues = primaryCues,
+                alignedSecondaryCues = alignedEnglish,
+                displayMs = 14_000L,
+                extraHoldMs = 3_000L,
+            )
+        )
+
+        // 4. At 16.2s -> transitions cleanly to the next unknown line's English translation
+        assertEquals(
+            "I won't forgive betrayal.",
+            TvSyncEngine.resolveTvOverlayText(
+                mode = app.tatani.android.tvsync.TvOverlayTrackMode.PRIMARY_AUTO_HIDE,
+                primaryCues = primaryCues,
+                alignedSecondaryCues = alignedEnglish,
+                displayMs = 16_200L,
+                extraHoldMs = 3_000L,
+            )
+        )
     }
 }

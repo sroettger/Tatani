@@ -38,6 +38,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -96,6 +97,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     val discoveredDevices: StateFlow<List<CastLanDevice>> = castDiscovery.devices
     val castScanning: StateFlow<Boolean> = castDiscovery.scanning
     val maturityThresholdDays: StateFlow<Int> = sessionStore.watchMaturityDays
+    val autoPauseTv: StateFlow<Boolean> = sessionStore.watchAutoPauseTv
 
     private val _tvTrackLoading = MutableStateFlow(false)
     val tvTrackLoading: StateFlow<Boolean> = _tvTrackLoading.asStateFlow()
@@ -132,6 +134,12 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     private val _peekCueIndex = MutableStateFlow<Int?>(null)
     val peekCueIndex: StateFlow<Int?> = _peekCueIndex.asStateFlow()
 
+    private val _expandedKnownCueIndices = MutableStateFlow<Set<Int>>(emptySet())
+    val expandedKnownCueIndices: StateFlow<Set<Int>> = _expandedKnownCueIndices.asStateFlow()
+
+    private val _playingPreviewCueIndex = MutableStateFlow<Int?>(null)
+    val playingPreviewCueIndex: StateFlow<Int?> = _playingPreviewCueIndex.asStateFlow()
+
     private val _selectedWordCard = MutableStateFlow<WordCardEntity?>(null)
     val selectedWordCard: StateFlow<WordCardEntity?> = _selectedWordCard.asStateFlow()
 
@@ -154,6 +162,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     val explainState: StateFlow<ExplainPanelState> = _explainState.asStateFlow()
 
     private var explainStreamJob: Job? = null
+    private var previewPulseJob: Job? = null
     private var consecutivePrevSteps = 0
     private var lastRewindTargetIndex: Int? = null
     private var autoReconnectAttempted = false
@@ -386,6 +395,8 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         if (changed) {
             _forcedRevealCueIndex.value = null
             _peekCueIndex.value = null
+            _expandedKnownCueIndices.value = emptySet()
+            _playingPreviewCueIndex.value = null
             _selectedWordCard.value = null
             _selectedWordCue.value = null
             _lastSavedClipPath.value = null
@@ -1042,6 +1053,57 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
         }
     }
 
+    fun setAutoPauseTv(enabled: Boolean) {
+        sessionStore.setWatchAutoPauseTv(enabled)
+    }
+
+    fun toggleKnownCueExpanded(cueIndex: Int) {
+        _expandedKnownCueIndices.update { prev ->
+            if (cueIndex in prev) prev - cueIndex else prev + cueIndex
+        }
+    }
+
+    /**
+     * Replays [cue]'s actual spoken dialogue from the rolling 60-second TV audio buffer right on
+     * the phone (without pausing or rewinding the TV!), falling back to TTS if TV audio isn't buffered.
+     */
+    fun playLineAudioOnPhone(cue: ScoredCue) {
+        val epId = _episodeId.value
+        val previewFile = if (epId.isNotBlank()) {
+            tvSyncEngine.captureTemporaryCuePreviewFile(
+                episodeId = epId,
+                cueStartMs = cue.startMs,
+                cueEndMs = cue.endMs,
+            )
+        } else {
+            null
+        }
+        if (previewFile != null) {
+            clipAudioPlayer.playFile(previewFile.absolutePath)
+        } else {
+            tts.speak(cue.text, sessionStore.session.value?.learningLanguage ?: "ja")
+        }
+
+        previewPulseJob?.cancel()
+        _playingPreviewCueIndex.value = cue.cueIndex
+        previewPulseJob = viewModelScope.launch {
+            val durMs = (cue.endMs - cue.startMs + 600L).coerceIn(1_200L, 6_000L)
+            delay(durMs)
+            if (_playingPreviewCueIndex.value == cue.cueIndex) {
+                _playingPreviewCueIndex.value = null
+            }
+        }
+    }
+
+    fun quickLearnWordFromCue(token: CueWordToken, cue: ScoredCue) {
+        val attachAudio = canAttachLiveTvAudio(cue)
+        markForgotInTatani(
+            card = token.card,
+            cue = cue,
+            includeTvAudio = attachAudio,
+        )
+    }
+
     fun undoLastWordMutation() {
         val pending = _undoMutation.value ?: return
         _undoMutation.value = null
@@ -1056,25 +1118,38 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
 
     /**
      * Two-tier (<1s perceived latency) Explanation:
-     * - Tier 1 (0 ms synchronous): Pauses Chromecast & populates the Explain panel with the last
-     *   3 dialogue lines + preloaded word glosses/translations from memory on Frame 1.
+     * - Tier 1 (0 ms synchronous): Pauses Chromecast (only when [autoPauseTv] is ON!) & populates
+     *   the Explain panel with the 3-line dialogue context + preloaded word glosses on Frame 1.
      * - Tier 2 (~400-600 ms streaming): Streams 2-3 concise Flash-Lite bullets skipping known words.
      */
-    fun triggerExplain(effectiveCueMs: Long, customQuestion: String? = null) {
+    fun triggerExplain(
+        effectiveCueMs: Long,
+        customQuestion: String? = null,
+        targetCueIndex: Int? = null,
+    ) {
         speech.cancel()
-        pausePlaybackImmediate()
+        if (autoPauseTv.value) {
+            pausePlaybackImmediate()
+        }
 
         val cues = scoredTimeline.value
         if (cues.isEmpty()) return
 
         val existingContext = _explainState.value.contextCues
-        val contextCues = if (!customQuestion.isNullOrBlank() && _explainState.value.isOpen && existingContext.isNotEmpty()) {
-            existingContext
-        } else {
-            val endIdx = WatchComprehensionEngine.findMostRecentOrActiveCueIndex(cues, effectiveCueMs)
-                .coerceAtLeast(0)
-            val startIdx = (endIdx - 2).coerceAtLeast(0)
-            cues.subList(startIdx, endIdx + 1)
+        val contextCues = when {
+            targetCueIndex != null && targetCueIndex in cues.indices -> {
+                val startIdx = (targetCueIndex - 2).coerceAtLeast(0)
+                cues.subList(startIdx, targetCueIndex + 1)
+            }
+            !customQuestion.isNullOrBlank() && _explainState.value.isOpen && existingContext.isNotEmpty() -> {
+                existingContext
+            }
+            else -> {
+                val endIdx = WatchComprehensionEngine.findMostRecentOrActiveCueIndex(cues, effectiveCueMs)
+                    .coerceAtLeast(0)
+                val startIdx = (endIdx - 2).coerceAtLeast(0)
+                cues.subList(startIdx, endIdx + 1)
+            }
         }
         val target = contextCues.lastOrNull() ?: return
 
@@ -1153,7 +1228,8 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
 
     /**
      * 1-tap Push-to-Talk voice follow-up:
-     * - First tap pauses Chromecast, opens context lines immediately, and starts on-device `SpeechRecognizer`.
+     * - First tap pauses Chromecast (if [autoPauseTv] is ON), opens context lines immediately,
+     *   and starts on-device `SpeechRecognizer`.
      * - Automatic silence detection (or a second tap) submits the transcribed question to `watch-explain`.
      */
     fun onVoiceQuestionButtonTapped(effectiveCueMs: Long) {
@@ -1162,7 +1238,9 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
             return
         }
 
-        pausePlaybackImmediate()
+        if (autoPauseTv.value) {
+            pausePlaybackImmediate()
+        }
         explainStreamJob?.cancel()
 
         val cues = scoredTimeline.value
@@ -1202,6 +1280,7 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
     override fun onCleared() {
         super.onCleared()
         explainStreamJob?.cancel()
+        previewPulseJob?.cancel()
         castDiscovery.stopDiscovery()
         castClient.disconnect()
         speech.shutdown()

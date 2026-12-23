@@ -2,9 +2,10 @@ package app.tatani.android.tvsync
 
 /**
  * Thread-safe rolling 60-second mono 16-bit PCM ring buffer (`~1.92 MB` at 16 kHz).
- * Powers both:
- * 1. Optional 10-second WAV instant cross-language lock via `gemini-2.5-flash`, and
- * 2. 1-tap DVR audio snippet mining for flashcards (`[cue.startMs - 250ms .. cue.endMs + 350ms]`)
+ * Powers:
+ * 1. Optional 10-second WAV instant cross-language lock via dynamically discovered Gemini Flash models,
+ * 2. On-phone dialogue line replay (`🔊`) without pausing or rewinding the TV, and
+ * 3. 1-tap DVR audio snippet mining for flashcards (`[cue.startMs - 250ms .. cue.endMs + 350ms]`)
  *    for any line spoken within the last 60 seconds!
  */
 class TvPcmRingBuffer(

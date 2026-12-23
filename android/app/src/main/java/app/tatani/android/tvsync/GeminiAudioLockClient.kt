@@ -270,10 +270,17 @@ class GeminiAudioLockClient(
 
     companion object {
         private const val MODELS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+        private val VERSION_RE = Regex("""^gemini-(\d+)(?:\.(\d+))?""")
 
         internal fun isEligibleMultimodalGeminiModel(id: String): Boolean {
             val lower = id.lowercase(Locale.US)
             if (!lower.startsWith("gemini-")) return false
+            if (lower.startsWith("gemini-1.") ||
+                lower.startsWith("gemini-2.0") ||
+                lower.startsWith("gemini-2.5")
+            ) {
+                return false
+            }
             val excludedTokens = listOf(
                 "embedding",
                 "imagen",
@@ -284,21 +291,18 @@ class GeminiAudioLockClient(
                 "computer-use",
                 "image-generation",
                 "live",
+                "transcribe",
+                "decision",
             )
             return excludedTokens.none { it in lower }
         }
 
         internal fun rankModelForAudioSync(id: String): Int {
             val lower = id.lowercase(Locale.US)
-            val genScore = when {
-                lower.startsWith("gemini-4") -> 400
-                lower.startsWith("gemini-3.5") -> 350
-                lower.startsWith("gemini-3.1") -> 310
-                lower.startsWith("gemini-3") -> 300
-                lower.startsWith("gemini-2.5") -> 250
-                lower.startsWith("gemini-2") -> 200
-                else -> 100
-            }
+            val match = VERSION_RE.find(lower)
+            val major = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            val minor = match?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            val genScore = major * 100 + minor * 10
             val tierScore = when {
                 "flash" in lower && "lite" !in lower -> 40
                 "flash-lite" in lower -> 35

@@ -342,9 +342,9 @@ fun TvSyncSettingsDialog(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val holdOptions = listOf(
-                        1_000L to "+1s",
-                        2_200L to "+2.2s",
-                        4_000L to "+4s",
+                        1_500L to "+1.5s",
+                        SessionStore.DEFAULT_TV_HOLD_MS to "+3s",
+                        5_000L to "+5s",
                         SessionStore.HOLD_UNTIL_NEXT_LINE_MS to "Until next line",
                     )
                     for ((ms, label) in holdOptions) {

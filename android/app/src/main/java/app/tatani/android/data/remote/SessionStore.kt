@@ -119,6 +119,11 @@ class SessionStore private constructor(
     )
     val watchMaturityDays: StateFlow<Int> = _watchMaturityDays.asStateFlow()
 
+    private val _watchAutoPauseTv = MutableStateFlow(
+        backing.getBoolean("watch_auto_pause_tv", true)
+    )
+    val watchAutoPauseTv: StateFlow<Boolean> = _watchAutoPauseTv.asStateFlow()
+
     private val _tvSyncIp = MutableStateFlow(
         backing.getString("tv_sync_ip", DEFAULT_TV_IP)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_TV_IP
     )
@@ -140,7 +145,7 @@ class SessionStore private constructor(
     val tvOverlayBgAlpha: StateFlow<Int> = _tvOverlayBgAlpha.asStateFlow()
 
     private val _tvOverlayTrackMode = MutableStateFlow(
-        backing.getString("tv_overlay_track_mode", "PRIMARY") ?: "PRIMARY"
+        backing.getString("tv_overlay_track_mode", "PRIMARY_AUTO_HIDE") ?: "PRIMARY_AUTO_HIDE"
     )
     val tvOverlayTrackMode: StateFlow<String> = _tvOverlayTrackMode.asStateFlow()
 
@@ -226,6 +231,12 @@ class SessionStore private constructor(
         val clamped = days.coerceIn(0, 365)
         backing.edit { putInt("watch_maturity_days", clamped) }
         _watchMaturityDays.value = clamped
+    }
+
+    @Synchronized
+    fun setWatchAutoPauseTv(enabled: Boolean) {
+        backing.edit { putBoolean("watch_auto_pause_tv", enabled) }
+        _watchAutoPauseTv.value = enabled
     }
 
     @Synchronized
@@ -387,7 +398,7 @@ class SessionStore private constructor(
 
     companion object {
         const val DEFAULT_TV_IP = "192.168.1.211"
-        const val DEFAULT_TV_HOLD_MS = 2_200L
+        const val DEFAULT_TV_HOLD_MS = 3_000L
         const val HOLD_UNTIL_NEXT_LINE_MS = 30_000L
 
         fun inMemory(initialSession: AuthSession? = null): SessionStore {

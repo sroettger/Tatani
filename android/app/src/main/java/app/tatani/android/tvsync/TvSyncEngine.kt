@@ -29,15 +29,15 @@ enum class TvSyncPhase {
 }
 
 enum class TvOverlayTrackMode(val code: String, val shortLabel: String) {
+    PRIMARY_AUTO_HIDE("PRIMARY_AUTO_HIDE", "Smart EN"),
+    TRANSLATION("TRANSLATION", "English"),
+    DUAL("DUAL", "JP + EN"),
     PRIMARY("PRIMARY", "Japanese"),
-    PRIMARY_AUTO_HIDE("PRIMARY_AUTO_HIDE", "Smart"),
-    TRANSLATION("TRANSLATION", "Translation"),
-    DUAL("DUAL", "Both"),
     OFF("OFF", "Off");
 
     companion object {
         fun fromCode(raw: String?): TvOverlayTrackMode =
-            entries.firstOrNull { it.code.equals(raw?.trim(), ignoreCase = true) } ?: PRIMARY
+            entries.firstOrNull { it.code.equals(raw?.trim(), ignoreCase = true) } ?: PRIMARY_AUTO_HIDE
     }
 }
 
@@ -926,34 +926,18 @@ class TvSyncEngine(
         val holdMs = sessionStore.tvSubtitleHoldMs.value
         val displayMs = (playbackMs + st.userOffsetMs).coerceAtLeast(0L)
         val primaryIdx = findDisplayScoredCueIndex(pCues, displayMs, holdMs)
-        val primaryCue = pCues.getOrNull(primaryIdx)
 
         val shouldRenderOnTv = st.phase == TvSyncPhase.LOCKED || st.phase == TvSyncPhase.PAUSED
-        val overlayText: String? = if (!shouldRenderOnTv || st.overlayTrackMode == TvOverlayTrackMode.OFF) {
+        val overlayText: String? = if (!shouldRenderOnTv) {
             null
         } else {
-            when (st.overlayTrackMode) {
-                TvOverlayTrackMode.PRIMARY -> primaryCue?.text
-                TvOverlayTrackMode.PRIMARY_AUTO_HIDE -> {
-                    if (primaryCue != null && primaryCue.hasBlockingWords) primaryCue.text else null
-                }
-                TvOverlayTrackMode.TRANSLATION -> {
-                    val secCue = findDisplayRawCue(sCues, displayMs, holdMs)
-                    secCue?.text?.ifBlank { null } ?: primaryCue?.translationEn?.ifBlank { null }
-                }
-                TvOverlayTrackMode.DUAL -> {
-                    val jp = primaryCue?.text?.trim().orEmpty()
-                    val trans = findDisplayRawCue(sCues, displayMs, holdMs)?.text?.trim()
-                        ?.ifEmpty { null }
-                        ?: primaryCue?.translationEn?.trim()?.ifEmpty { null }
-                    when {
-                        jp.isNotEmpty() && !trans.isNullOrEmpty() -> "$jp\n$trans"
-                        jp.isNotEmpty() -> jp
-                        else -> trans
-                    }
-                }
-                TvOverlayTrackMode.OFF -> null
-            }
+            resolveTvOverlayText(
+                mode = st.overlayTrackMode,
+                primaryCues = pCues,
+                alignedSecondaryCues = sCues,
+                displayMs = displayMs,
+                extraHoldMs = holdMs,
+            )
         }
 
         overlayClient.updateIfChanged(
@@ -978,6 +962,50 @@ class TvSyncEngine(
         }
     }
 
+    /**
+     * Slices `[cueStartMs - 250ms .. cueEndMs + 350ms]` from the rolling 60-second TV PCM ring buffer
+     * into a temporary `.wav` file in `cacheDir` so the learner can replay any line spoken in the last
+     * minute quietly on their phone without pausing or rewinding the TV!
+     */
+    fun captureTemporaryCuePreviewFile(
+        episodeId: String,
+        cueStartMs: Long,
+        cueEndMs: Long,
+    ): File? {
+        val st = _state.value
+        if (!st.active || st.episodeId != episodeId) return null
+        if (st.phase != TvSyncPhase.LOCKED && st.phase != TvSyncPhase.PAUSED) return null
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val (headDisplayMs, silentTailMs) = synchronized(engineLock) {
+            val rawPlayback = computeCurrentPlaybackMsLocked(nowElapsed, st.phase)
+            val pausedDur = if (!externalCastActive && st.phase == TvSyncPhase.PAUSED && pausedSinceElapsedMs > 0L) {
+                (nowElapsed - pausedSinceElapsedMs).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            (rawPlayback + st.userOffsetMs).coerceAtLeast(0L) to pausedDur
+        }
+
+        val extracted = pcmRingBuffer.extractCueClip(
+            newestAudioPlaybackMs = headDisplayMs,
+            silentTailMsInBuffer = silentTailMs,
+            cueStartMs = cueStartMs,
+            cueEndMs = cueEndMs,
+        ) ?: return null
+
+        return runCatching {
+            val outFile = File(appContext.cacheDir, "tv_preview_cue.wav")
+            val wav = TvSyncProtocols.encodeMono16BitWav(
+                samples = extracted.first,
+                sampleRate = extracted.second,
+                fadeEdgeMs = 15,
+            )
+            outFile.writeBytes(wav)
+            outFile
+        }.getOrNull()
+    }
+
     private fun computeCurrentPlaybackMsLocked(nowElapsed: Long, phase: TvSyncPhase): Long {
         if (externalCastActive) {
             return if (externalCastPlaying) {
@@ -995,68 +1023,6 @@ class TvSyncEngine(
 
     private fun currentAccruedPlayingMsLocked(): Long = totalAccruedPlayingMs
 
-    private fun findDisplayScoredCueIndex(
-        cues: List<ScoredCue>,
-        timeMs: Long,
-        extraHoldMs: Long,
-    ): Int {
-        if (cues.isEmpty()) return -1
-        var low = 0
-        var high = cues.lastIndex
-        var ans = -1
-        while (low <= high) {
-            val mid = (low + high) ushr 1
-            if (cues[mid].startMs <= timeMs) {
-                ans = mid
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-        if (ans < 0) return -1
-        val cue = cues[ans]
-        val nextStart = cues.getOrNull(ans + 1)?.startMs
-        val effectiveEnd = computeEffectiveCueDisplayEndMs(
-            startMs = cue.startMs,
-            rawEndMs = cue.endMs,
-            textLength = cue.text.length,
-            nextCueStartMs = nextStart,
-            extraHoldMs = extraHoldMs,
-        )
-        return if (timeMs <= effectiveEnd) ans else -1
-    }
-
-    private fun findDisplayRawCue(
-        cues: List<RawTimedCue>,
-        timeMs: Long,
-        extraHoldMs: Long,
-    ): RawTimedCue? {
-        if (cues.isEmpty()) return null
-        var low = 0
-        var high = cues.lastIndex
-        var ans = -1
-        while (low <= high) {
-            val mid = (low + high) ushr 1
-            if (cues[mid].startMs <= timeMs) {
-                ans = mid
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-        if (ans < 0) return null
-        val cue = cues[ans]
-        val nextStart = cues.getOrNull(ans + 1)?.startMs
-        val effectiveEnd = computeEffectiveCueDisplayEndMs(
-            startMs = cue.startMs,
-            rawEndMs = cue.endMs,
-            textLength = cue.text.length,
-            nextCueStartMs = nextStart,
-            extraHoldMs = extraHoldMs,
-        )
-        return if (timeMs <= effectiveEnd) cue else null
-    }
-
     private fun formatSec(ms: Long): String {
         val s = (ms.coerceAtLeast(0L) / 1000L)
         return String.format(Locale.US, "%02d:%02d", s / 60L, s % 60L)
@@ -1072,6 +1038,222 @@ class TvSyncEngine(
         private const val SHORT_SCENE_CUT_MAX_MS = 4_000L
 
         /**
+         * Resolves the exact subtitle string to render on the TV X11 overlay at [displayMs]:
+         * - [TvOverlayTrackMode.PRIMARY_AUTO_HIDE] (`Smart EN`):
+         *   - Auto-hides (`null`) whenever all words in the spoken line are already mature in SRS.
+         *   - Shows **only the clean direct English/translation line** whenever a line contains
+         *     unknown or fragile words (`hasBlockingWords == true`), holding it comfortably across
+         *     any subsequent hidden known replies (`"うん"`, `"そうだな"`) and clamping only against
+         *     the next cue that actually needs to show on the TV!
+         */
+        fun resolveTvOverlayText(
+            mode: TvOverlayTrackMode,
+            primaryCues: List<ScoredCue>,
+            alignedSecondaryCues: List<RawTimedCue>,
+            displayMs: Long,
+            extraHoldMs: Long,
+        ): String? {
+            return when (mode) {
+                TvOverlayTrackMode.OFF -> null
+
+                TvOverlayTrackMode.PRIMARY_AUTO_HIDE -> {
+                    resolveSmartTranslationText(
+                        primaryCues = primaryCues,
+                        alignedSecondaryCues = alignedSecondaryCues,
+                        displayMs = displayMs,
+                        extraHoldMs = extraHoldMs,
+                    )
+                }
+
+                TvOverlayTrackMode.TRANSLATION -> {
+                    val secCue = findDisplayRawCue(alignedSecondaryCues, displayMs, extraHoldMs)
+                    if (secCue != null && secCue.text.isNotBlank()) {
+                        secCue.text
+                    } else {
+                        val pIdx = findDisplayScoredCueIndex(primaryCues, displayMs, extraHoldMs)
+                        primaryCues.getOrNull(pIdx)?.translationEn?.takeIf { it.isNotBlank() }
+                    }
+                }
+
+                TvOverlayTrackMode.DUAL -> {
+                    val pIdx = findDisplayScoredCueIndex(primaryCues, displayMs, extraHoldMs)
+                    val pCue = primaryCues.getOrNull(pIdx)
+                    val jp = pCue?.text?.trim().orEmpty()
+                    val trans = findDisplayRawCue(alignedSecondaryCues, displayMs, extraHoldMs)?.text?.trim()
+                        ?.ifEmpty { null }
+                        ?: pCue?.translationEn?.trim()?.ifEmpty { null }
+                    when {
+                        jp.isNotEmpty() && !trans.isNullOrEmpty() -> "$jp\n$trans"
+                        jp.isNotEmpty() -> jp
+                        else -> trans
+                    }
+                }
+
+                TvOverlayTrackMode.PRIMARY -> {
+                    val pIdx = findDisplayScoredCueIndex(primaryCues, displayMs, extraHoldMs)
+                    primaryCues.getOrNull(pIdx)?.text
+                }
+            }
+        }
+
+        private fun resolveSmartTranslationText(
+            primaryCues: List<ScoredCue>,
+            alignedSecondaryCues: List<RawTimedCue>,
+            displayMs: Long,
+            extraHoldMs: Long,
+        ): String? {
+            if (primaryCues.isEmpty()) return null
+            // Binary search for last primary cue starting at or before displayMs
+            var low = 0
+            var high = primaryCues.lastIndex
+            var lastStarted = -1
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                if (primaryCues[mid].startMs <= displayMs) {
+                    lastStarted = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            if (lastStarted < 0) return null
+
+            // Walk backward to the most recent cue that actually has unknown/fragile words
+            var blockingIdx = lastStarted
+            while (blockingIdx >= 0 && !primaryCues[blockingIdx].hasBlockingWords) {
+                blockingIdx--
+            }
+            if (blockingIdx < 0) return null
+
+            val cue = primaryCues[blockingIdx]
+            val matchedSec = findOverlappingSecondaryCue(cue.startMs, cue.endMs, alignedSecondaryCues)
+            val cleanEnglish = matchedSec?.text?.trim()?.takeIf { it.isNotEmpty() }
+                ?: cue.translationEn.trim().takeIf { it.isNotEmpty() }
+                ?: cue.text.trim().takeIf { it.isNotEmpty() }
+                ?: return null
+
+            // Clamp ONLY against the next cue that will actually be displayed on the TV (ignoring hidden known replies!)
+            var nextBlockingStartMs: Long? = null
+            var k = blockingIdx + 1
+            while (k < primaryCues.size) {
+                if (primaryCues[k].hasBlockingWords) {
+                    nextBlockingStartMs = primaryCues[k].startMs
+                    break
+                }
+                k++
+            }
+
+            val rawEnd = maxOf(cue.endMs, matchedSec?.endMs ?: cue.endMs)
+            val comfortableHoldMs = maxOf(extraHoldMs, 2_800L)
+            val effectiveEnd = computeEffectiveCueDisplayEndMs(
+                startMs = cue.startMs,
+                rawEndMs = rawEnd,
+                textLength = cleanEnglish.length,
+                nextCueStartMs = nextBlockingStartMs,
+                extraHoldMs = comfortableHoldMs,
+            )
+            return if (displayMs <= effectiveEnd) cleanEnglish else null
+        }
+
+        private fun findOverlappingSecondaryCue(
+            startMs: Long,
+            endMs: Long,
+            secondaryCues: List<RawTimedCue>,
+        ): RawTimedCue? {
+            if (secondaryCues.isEmpty()) return null
+            val windowStart = startMs - 750L
+            val windowEnd = endMs + 750L
+            var low = 0
+            var high = secondaryCues.lastIndex
+            var firstIdx = secondaryCues.size
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                if (secondaryCues[mid].endMs >= windowStart) {
+                    firstIdx = mid
+                    high = mid - 1
+                } else {
+                    low = mid + 1
+                }
+            }
+            var bestCue: RawTimedCue? = null
+            var bestOverlap = Long.MIN_VALUE
+            var i = firstIdx
+            while (i < secondaryCues.size) {
+                val sec = secondaryCues[i]
+                if (sec.startMs > windowEnd) break
+                val overlap = minOf(endMs, sec.endMs) - maxOf(startMs, sec.startMs)
+                if (overlap > bestOverlap && overlap >= -450L) {
+                    bestOverlap = overlap
+                    bestCue = sec
+                }
+                i++
+            }
+            return bestCue
+        }
+
+        private fun findDisplayScoredCueIndex(
+            cues: List<ScoredCue>,
+            timeMs: Long,
+            extraHoldMs: Long,
+        ): Int {
+            if (cues.isEmpty()) return -1
+            var low = 0
+            var high = cues.lastIndex
+            var ans = -1
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                if (cues[mid].startMs <= timeMs) {
+                    ans = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            if (ans < 0) return -1
+            val cue = cues[ans]
+            val nextStart = cues.getOrNull(ans + 1)?.startMs
+            val effectiveEnd = computeEffectiveCueDisplayEndMs(
+                startMs = cue.startMs,
+                rawEndMs = cue.endMs,
+                textLength = cue.text.length,
+                nextCueStartMs = nextStart,
+                extraHoldMs = extraHoldMs,
+            )
+            return if (timeMs <= effectiveEnd) ans else -1
+        }
+
+        private fun findDisplayRawCue(
+            cues: List<RawTimedCue>,
+            timeMs: Long,
+            extraHoldMs: Long,
+        ): RawTimedCue? {
+            if (cues.isEmpty()) return null
+            var low = 0
+            var high = cues.lastIndex
+            var ans = -1
+            while (low <= high) {
+                val mid = (low + high) ushr 1
+                if (cues[mid].startMs <= timeMs) {
+                    ans = mid
+                    low = mid + 1
+                } else {
+                    high = mid - 1
+                }
+            }
+            if (ans < 0) return null
+            val cue = cues[ans]
+            val nextStart = cues.getOrNull(ans + 1)?.startMs
+            val effectiveEnd = computeEffectiveCueDisplayEndMs(
+                startMs = cue.startMs,
+                rawEndMs = cue.endMs,
+                textLength = cue.text.length,
+                nextCueStartMs = nextStart,
+                extraHoldMs = extraHoldMs,
+            )
+            return if (timeMs <= effectiveEnd) cue else null
+        }
+
+        /**
          * Extends tight waveform-end subtitle timestamps so lines stay comfortably readable on the TV
          * (`>= 2.4s + 55ms/char` minimum duration and `+extraHoldMs` post-speech linger), while clamping
          * cleanly at `nextCueStartMs - 1` so consecutive lines transition without any `CLEAR` blink.
@@ -1083,7 +1265,7 @@ class TvSyncEngine(
             nextCueStartMs: Long?,
             extraHoldMs: Long,
         ): Long {
-            val minDurationMs = (2_400L + textLength.coerceAtLeast(0) * 55L).coerceAtMost(6_500L)
+            val minDurationMs = (2_400L + textLength.coerceAtLeast(0) * 55L).coerceAtMost(7_500L)
             val desiredEndMs = maxOf(
                 rawEndMs + extraHoldMs.coerceAtLeast(0L),
                 startMs + minDurationMs,

@@ -204,9 +204,10 @@ Deno.test("extractBearerToken parses Authorization header case-insensitively and
   assert(corsHeaders["Access-Control-Allow-Methods"].includes("DELETE"));
 });
 
-Deno.test("resolveAiModel upgrades deprecated gemini-2.5-flash to gemini-3.5-flash-lite and callAiChatCompletions falls back across Flash-Lite models", async () => {
+Deno.test("resolveAiModel upgrades deprecated gemini-2.5-* to gemini-3.5-flash-lite and callAiChatCompletions auto-discovers live models on 404", async () => {
   assertEquals(DEFAULT_AI_MODEL, "gemini-3.5-flash-lite");
   assertEquals(resolveAiModel("gemini-2.5-flash"), "gemini-3.5-flash-lite");
+  assertEquals(resolveAiModel("gemini-2.5-flash-lite"), "gemini-3.5-flash-lite");
   assertEquals(resolveAiModel("google/gemini-2.5-flash"), "gemini-3.5-flash-lite");
 
   const byokReq = new Request("https://example.com", {
@@ -235,6 +236,34 @@ Deno.test("resolveAiModel upgrades deprecated gemini-2.5-flash to gemini-3.5-fla
   );
   assertEquals(resp.status, 200);
   assertEquals(triedModels, ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
+
+  // Simulate all static models returning 404 -> dynamic GET /v1beta/models discovers gemini-3.9-flash-lite -> 200 OK
+  const dynamicCalls: string[] = [];
+  const discoveredResp = await callAiChatCompletions(
+    { messages: [{ role: "user", content: "hello" }] },
+    "test-key",
+    async (url, init) => {
+      if (String(url).includes("/v1beta/models")) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent"] },
+              { name: "models/gemini-3.9-flash-lite", supportedGenerationMethods: ["generateContent"] },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { model: string };
+      dynamicCalls.push(parsed.model);
+      if (parsed.model === "gemini-3.9-flash-lite") {
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: { message: "Model retired" } }), { status: 404 });
+    },
+  );
+  assertEquals(discoveredResp.status, 200);
+  assertEquals(dynamicCalls[dynamicCalls.length - 1], "gemini-3.9-flash-lite");
 
   // Short-circuit immediately on permanent API_KEY_INVALID without burning fallback calls
   const invalidTries: string[] = [];
