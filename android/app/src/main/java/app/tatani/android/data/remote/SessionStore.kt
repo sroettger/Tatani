@@ -119,6 +119,41 @@ class SessionStore private constructor(
     )
     val watchMaturityDays: StateFlow<Int> = _watchMaturityDays.asStateFlow()
 
+    private val _tvSyncIp = MutableStateFlow(
+        backing.getString("tv_sync_ip", DEFAULT_TV_IP)?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_TV_IP
+    )
+    val tvSyncIp: StateFlow<String> = _tvSyncIp.asStateFlow()
+
+    private val _tvOverlayFontSizePx = MutableStateFlow(
+        backing.getInt("tv_overlay_font_px", 52).coerceIn(24, 96)
+    )
+    val tvOverlayFontSizePx: StateFlow<Int> = _tvOverlayFontSizePx.asStateFlow()
+
+    private val _tvOverlayYOffsetPx = MutableStateFlow(
+        backing.getInt("tv_overlay_y_offset_px", 24).coerceIn(0, 180)
+    )
+    val tvOverlayYOffsetPx: StateFlow<Int> = _tvOverlayYOffsetPx.asStateFlow()
+
+    private val _tvOverlayBgAlpha = MutableStateFlow(
+        backing.getInt("tv_overlay_bg_alpha", 145).coerceIn(0, 235)
+    )
+    val tvOverlayBgAlpha: StateFlow<Int> = _tvOverlayBgAlpha.asStateFlow()
+
+    private val _tvOverlayTrackMode = MutableStateFlow(
+        backing.getString("tv_overlay_track_mode", "PRIMARY") ?: "PRIMARY"
+    )
+    val tvOverlayTrackMode: StateFlow<String> = _tvOverlayTrackMode.asStateFlow()
+
+    private val _tvTranslationLang = MutableStateFlow(
+        backing.getString("tv_translation_lang", "en") ?: "en"
+    )
+    val tvTranslationLang: StateFlow<String> = _tvTranslationLang.asStateFlow()
+
+    private val _tvGeminiApiKey = MutableStateFlow(
+        backing.getString("tv_gemini_api_key", "")?.trim().orEmpty()
+    )
+    val tvGeminiApiKey: StateFlow<String> = _tvGeminiApiKey.asStateFlow()
+
     private fun loadFromBacking(): AuthSession? {
         val uid = backing.getString("user_id", null) ?: return null
         val access = backing.getString("access_token", null) ?: return null
@@ -172,6 +207,68 @@ class SessionStore private constructor(
         val clamped = days.coerceIn(0, 365)
         backing.edit { putInt("watch_maturity_days", clamped) }
         _watchMaturityDays.value = clamped
+    }
+
+    @Synchronized
+    fun setTvSyncIp(ip: String) {
+        val cleaned = ip.trim().ifEmpty { DEFAULT_TV_IP }
+        backing.edit { putString("tv_sync_ip", cleaned) }
+        _tvSyncIp.value = cleaned
+    }
+
+    @Synchronized
+    fun setTvOverlayStyle(fontSizePx: Int, yOffsetPx: Int, bgAlpha: Int) {
+        val f = fontSizePx.coerceIn(24, 96)
+        val y = yOffsetPx.coerceIn(0, 180)
+        val a = bgAlpha.coerceIn(0, 235)
+        backing.edit {
+            putInt("tv_overlay_font_px", f)
+            putInt("tv_overlay_y_offset_px", y)
+            putInt("tv_overlay_bg_alpha", a)
+        }
+        _tvOverlayFontSizePx.value = f
+        _tvOverlayYOffsetPx.value = y
+        _tvOverlayBgAlpha.value = a
+    }
+
+    @Synchronized
+    fun setTvOverlayTrackMode(mode: String) {
+        val cleaned = mode.trim().uppercase().ifEmpty { "PRIMARY" }
+        backing.edit { putString("tv_overlay_track_mode", cleaned) }
+        _tvOverlayTrackMode.value = cleaned
+    }
+
+    @Synchronized
+    fun setTvTranslationLang(lang: String) {
+        val cleaned = lang.trim().lowercase().ifEmpty { "en" }
+        backing.edit { putString("tv_translation_lang", cleaned) }
+        _tvTranslationLang.value = cleaned
+    }
+
+    @Synchronized
+    fun setTvGeminiApiKey(key: String) {
+        val cleaned = key.trim()
+        backing.edit {
+            if (cleaned.isEmpty()) remove("tv_gemini_api_key")
+            else putString("tv_gemini_api_key", cleaned)
+        }
+        _tvGeminiApiKey.value = cleaned
+    }
+
+    @Synchronized
+    fun getTvSyncOffsetMs(scopeKey: String): Long {
+        if (scopeKey.isBlank()) return 0L
+        return backing.getLong("tv_sync_offset_ms:$scopeKey", 0L).coerceIn(-600_000L, 600_000L)
+    }
+
+    @Synchronized
+    fun setTvSyncOffsetMs(scopeKey: String, offsetMs: Long) {
+        if (scopeKey.isBlank()) return
+        val clamped = offsetMs.coerceIn(-600_000L, 600_000L)
+        backing.edit {
+            if (clamped == 0L) remove("tv_sync_offset_ms:$scopeKey")
+            else putLong("tv_sync_offset_ms:$scopeKey", clamped)
+        }
     }
 
     @Synchronized
@@ -243,6 +340,8 @@ class SessionStore private constructor(
     }
 
     companion object {
+        const val DEFAULT_TV_IP = "192.168.1.211"
+
         fun inMemory(initialSession: AuthSession? = null): SessionStore {
             val store = SessionStore(InMemorySessionBacking())
             if (initialSession != null) {

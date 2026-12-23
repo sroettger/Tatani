@@ -12,6 +12,7 @@ import app.tatani.android.data.remote.SessionStore
 import app.tatani.android.data.remote.SupabaseClient
 import app.tatani.android.data.remote.UserWordStateDto
 import app.tatani.android.domain.SrsEngine
+import app.tatani.android.watch.RawTimedCue
 import app.tatani.android.watch.SubtitleCueParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -28,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
+import java.io.File
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -136,6 +138,61 @@ class TataniRepository(
             hasServerState = true,
         )
         persistSnapshotOptimistic(card, next, nowMs, autoFlush = autoFlush)
+        return previous
+    }
+
+    /**
+     * Mines [card] during TV Live Sync / Watch mode, attaching an optional locally recorded 16 kHz
+     * mono WAV snippet from the live TV audio ring buffer onto the card's primary `EpisodeContext`
+     * and queueing the word into active 4-hour SRS review.
+     */
+    suspend fun mineWordWithTvClipOptimistic(
+        card: WordCardEntity,
+        cueText: String,
+        cueTranslationEn: String = "",
+        episodeId: String = "",
+        animeTitle: String = "",
+        episodeNumber: Int = 0,
+        audioClipPath: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        autoFlush: Boolean = true,
+    ): SrsEngine.SrsSnapshot {
+        val previous = card.toSrsSnapshot()
+        val existingContexts = decodeContexts(card)
+        val cleanCue = cueText.trim()
+        val updatedCard = if (cleanCue.isNotEmpty()) {
+            val existingMatch = existingContexts.firstOrNull { it.jp.trim() == cleanCue }
+            val mergedContext = SrsEngine.EpisodeContext(
+                jp = cleanCue,
+                en = cueTranslationEn.ifBlank { existingMatch?.en.orEmpty() },
+                animeTitle = animeTitle.ifBlank { existingMatch?.animeTitle ?: card.animeTitle },
+                episodeNumber = if (episodeNumber > 0) episodeNumber else (existingMatch?.episodeNumber ?: card.episodeNumber),
+                episodeId = episodeId.ifBlank { existingMatch?.episodeId ?: card.primaryEpisodeId.orEmpty() },
+                audioClipPath = audioClipPath ?: existingMatch?.audioClipPath,
+            )
+            val newContexts = listOf(mergedContext) + existingContexts.filterNot { it.jp.trim() == cleanCue }
+            card.copy(contextsJson = supabase.json.encodeToString(newContexts.take(12)))
+        } else {
+            card
+        }
+
+        val nowIso = Instant.ofEpochMilli(nowMs).toString()
+        val consolidationMs = SrsEngine.INITIAL_CONSOLIDATION_HOURS * 3_600_000L
+        val next = SrsEngine.SrsSnapshot(
+            word = updatedCard.word,
+            reading = updatedCard.reading,
+            level = updatedCard.level,
+            state = "learning",
+            preference = "study",
+            knownSource = "learned",
+            correctStreak = 0,
+            srsLevel = 0,
+            srsDueAtEpochMs = nowMs + consolidationMs,
+            lastReviewedAtIso = nowIso,
+            markedKnownAtIso = updatedCard.markedKnownAtIso ?: nowIso,
+            hasServerState = true,
+        )
+        persistSnapshotOptimistic(updatedCard, next, nowMs, autoFlush = autoFlush)
         return previous
     }
 
@@ -614,9 +671,26 @@ class TataniRepository(
                     )
                 }
 
+                val existingLocalDeck = dao.getDeckCardsSnapshot(lang)
+                val existingByWord = existingLocalDeck.associateBy { it.word }
+
                 val entities = cardBuilder.values.map { item ->
                     val st = stateMap[item.word]
                     val dueMs = resolveDueMillis(st)
+                    val localCard = existingByWord[item.word]
+                    val localAudioContexts = if (localCard != null) {
+                        decodeContexts(localCard).filter { ctx ->
+                            !ctx.audioClipPath.isNullOrBlank() && File(ctx.audioClipPath).exists()
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    val mergedContexts = if (localAudioContexts.isEmpty()) {
+                        item.contexts
+                    } else {
+                        val audioJpSet = localAudioContexts.mapTo(HashSet()) { it.jp.trim() }
+                        localAudioContexts + item.contexts.filterNot { it.jp.trim() in audioJpSet }
+                    }
                     WordCardEntity(
                         word = item.word,
                         learningLanguage = lang,
@@ -639,13 +713,13 @@ class TataniRepository(
                         seasonNumber = item.seasonNumber,
                         episodeNumber = item.episodeNumber,
                         animeTitle = item.animeTitle,
-                        contextsJson = supabase.json.encodeToString(item.contexts),
+                        contextsJson = supabase.json.encodeToString(mergedContexts),
                     )
                 }.toMutableList()
 
                 // Preserve any locally cached graduated SRS cards whose anime was removed from library
                 val builtWords = entities.mapTo(HashSet()) { it.word }
-                val existingGraduated = dao.getDeckCardsSnapshot(lang).filter { existing ->
+                val existingGraduated = existingLocalDeck.filter { existing ->
                     existing.word !in builtWords &&
                         (resolveDueMillis(stateMap[existing.word]) != null ||
                             existing.word in concurrentWords ||
@@ -912,6 +986,73 @@ class TataniRepository(
             )
         }
         dao.replaceEpisodeCues(episodeId, lang, entities)
+    }
+
+    fun observeTvOverlayTrack(episodeId: String, trackLang: String): Flow<List<EpisodeCueEntity>> =
+        dao.observeEpisodeCues(episodeId, "tv:${trackLang.trim().lowercase()}")
+
+    suspend fun getCachedTvOverlayTrack(episodeId: String, trackLang: String): List<RawTimedCue> {
+        val keyLang = "tv:${trackLang.trim().lowercase()}"
+        return dao.getEpisodeCuesSnapshot(episodeId, keyLang).map {
+            RawTimedCue(startMs = it.startMs, endMs = it.endMs, text = it.text)
+        }
+    }
+
+    suspend fun loadOrFetchTvOverlayTrack(
+        episodeId: String,
+        trackLang: String,
+        forceRefresh: Boolean = false,
+    ): Result<List<RawTimedCue>> = runCatching {
+        val normLang = trackLang.trim().lowercase().ifEmpty { "en" }
+        val keyLang = "tv:$normLang"
+        if (!forceRefresh) {
+            val cached = dao.getEpisodeCuesSnapshot(episodeId, keyLang)
+            if (cached.isNotEmpty()) {
+                return@runCatching cached.map { RawTimedCue(it.startMs, it.endMs, it.text) }
+            }
+        }
+        val rawContent = supabase.fetchRawSubtitlesForLanguage(episodeId, normLang).getOrThrow()
+        val parsed = SubtitleCueParser.parseTimedSubtitleCues(rawContent)
+        if (parsed.isEmpty()) {
+            error("Fetched ${normLang.uppercase()} subtitle file had no timed dialogue cues.")
+        }
+        val entities = parsed.mapIndexed { idx, cue ->
+            EpisodeCueEntity(
+                episodeId = episodeId,
+                learningLanguage = keyLang,
+                cueIndex = idx,
+                startMs = cue.startMs,
+                endMs = cue.endMs,
+                text = cue.text,
+            )
+        }
+        dao.replaceEpisodeCues(episodeId, keyLang, entities)
+        parsed
+    }
+
+    suspend fun importCustomTvOverlayTrack(
+        episodeId: String,
+        trackLang: String,
+        rawSubtitleText: String,
+    ): Result<List<RawTimedCue>> = runCatching {
+        val normLang = trackLang.trim().lowercase().ifEmpty { "en" }
+        val keyLang = "tv:$normLang"
+        val parsed = SubtitleCueParser.parseTimedSubtitleCues(rawSubtitleText)
+        if (parsed.isEmpty()) {
+            error("Selected file had no timed .srt / .ass / .vtt cues.")
+        }
+        val entities = parsed.mapIndexed { idx, cue ->
+            EpisodeCueEntity(
+                episodeId = episodeId,
+                learningLanguage = keyLang,
+                cueIndex = idx,
+                startMs = cue.startMs,
+                endMs = cue.endMs,
+                text = cue.text,
+            )
+        }
+        dao.replaceEpisodeCues(episodeId, keyLang, entities)
+        parsed
     }
 
     suspend fun deleteAccountDataAndSignOut(): Result<Unit> {

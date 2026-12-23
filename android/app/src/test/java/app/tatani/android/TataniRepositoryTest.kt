@@ -801,5 +801,82 @@ class TataniRepositoryTest {
         assertEquals("prior", restored.knownSource)
         assertNull(restored.srsDueAtEpochMs)
     }
+
+    @Test
+    fun `mineWordWithTvClipOptimistic attaches local WAV audioClipPath and preserves it across syncAllFromServer`() = runTest {
+        val tempWav = java.io.File.createTempFile("tatani_tv_clip_test_", ".wav").apply {
+            writeBytes(ByteArray(128))
+            deleteOnExit()
+        }
+
+        val dao = FakeTataniDao()
+        val store = SessionStore.inMemory(activeSession())
+        val http = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                when {
+                    path.endsWith("/rest/v1/user_anime") -> jsonResponse(
+                        req,
+                        200,
+                        """[{"position":1,"anime":{"id":"anime-1","title_en":"Frieren","title_romaji":"Sousou no Frieren","title_jp":"葬送のフリーレン","cover_url":null,"episode_count":28}}]"""
+                    )
+                    path.endsWith("/rest/v1/episodes") -> jsonResponse(
+                        req,
+                        200,
+                        """[{"id":"ep-1","episode_number":1,"title_en":"The Journey's End","title_jp":null,"processing_status":"ready","seasons":{"anime_id":"anime-1","season_number":1}}]"""
+                    )
+                    path.endsWith("/rest/v1/episode_vocab_cache") -> jsonResponse(
+                        req,
+                        200,
+                        """[{"episode_id":"ep-1","vocab":[{"word":"覚悟","reading":"かくご","meaning":"resolve","partOfSpeech":"noun","level":"N2","frequency":2,"sentences":["覚悟はできている。"],"sentenceTranslations":["I am prepared."]}]}]"""
+                    )
+                    path.endsWith("/rest/v1/user_word_state") && req.method == "GET" -> jsonResponse(
+                        req,
+                        200,
+                        """[{"word":"覚悟","reading":"かくご","level":"N2","learning_language":"ja","state":"learning","preference":"study","known_source":"learned","correct_streak":0,"srs_level":0,"srs_due_at":"2026-12-24T00:00:00Z","last_reviewed_at":"2026-12-23T20:00:00Z","marked_known_at":"2026-12-23T20:00:00Z"}]"""
+                    )
+                    else -> jsonResponse(req, 200, "[]")
+                }
+            }
+            .build()
+        val repo = TataniRepository(dao, store, SupabaseClient(store, "https://example.supabase.co", "anon", http))
+
+        val initial = WordCardEntity(
+            word = "覚悟",
+            learningLanguage = "ja",
+            reading = "かくご",
+            meaning = "resolve",
+            level = "N2",
+            primaryEpisodeId = "ep-1",
+            animeTitle = "Frieren",
+            episodeNumber = 1,
+        )
+        dao.upsertWordCard(initial)
+
+        repo.mineWordWithTvClipOptimistic(
+            card = initial,
+            cueText = "覚悟を決めて前に進め！",
+            cueTranslationEn = "Make up your mind and move forward!",
+            episodeId = "ep-1",
+            animeTitle = "Frieren",
+            episodeNumber = 1,
+            audioClipPath = tempWav.absolutePath,
+            nowMs = 1_735_000_000_000L,
+            autoFlush = false,
+        )
+
+        val mined = dao.getWordCard("覚悟", "ja")!!
+        val minedContexts = repo.decodeContexts(mined)
+        assertEquals(tempWav.absolutePath, minedContexts.first().audioClipPath)
+
+        // Full server sync must keep the on-device TV WAV clip attached to the card's contexts
+        repo.syncAllFromServer()
+        val afterSync = dao.getWordCard("覚悟", "ja")!!
+        val afterSyncContexts = repo.decodeContexts(afterSync)
+        assertTrue(afterSyncContexts.any { it.audioClipPath == tempWav.absolutePath })
+        assertEquals(tempWav.absolutePath, SrsEngine.pickContextualSentence(afterSyncContexts, 0)?.audioClipPath)
+        tempWav.delete()
+    }
 }
 

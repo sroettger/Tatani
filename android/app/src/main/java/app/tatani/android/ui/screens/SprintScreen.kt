@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Title
@@ -79,6 +80,7 @@ import app.tatani.android.ui.theme.SumiSurface
 import app.tatani.android.ui.theme.VermilionPrimary
 import app.tatani.android.ui.theme.WashiForeground
 import app.tatani.android.ui.theme.WashiMuted
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -147,6 +149,7 @@ fun SprintScreen(
 
     LaunchedEffect(current?.word, reviewedCount) {
         readingPeeked = false
+        viewModel.clipAudioPlayer.stop()
     }
 
     val contexts = remember(current?.word, current?.contextsJson) {
@@ -159,10 +162,17 @@ fun SprintScreen(
             current.srsLevel + current.correctStreak + reviewedCount
         )
     }
+    val tvClipPath = remember(activeContext?.audioClipPath) {
+        activeContext?.audioClipPath?.takeIf { it.isNotBlank() && File(it).exists() }
+    }
 
-    LaunchedEffect(current?.word, revealed, listeningMode) {
+    LaunchedEffect(current?.word, revealed, listeningMode, tvClipPath) {
         if (current != null && !revealed && listeningMode) {
-            viewModel.tts.speak(current.reading ?: current.word, session?.learningLanguage ?: "ja")
+            if (tvClipPath != null) {
+                viewModel.clipAudioPlayer.playFile(tvClipPath)
+            } else {
+                viewModel.tts.speak(current.reading ?: current.word, session?.learningLanguage ?: "ja")
+            }
         }
     }
 
@@ -172,7 +182,11 @@ fun SprintScreen(
         revealed = true
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         if (autoAudio) {
-            viewModel.tts.speak(card.reading ?: card.word, session?.learningLanguage ?: "ja")
+            if (tvClipPath != null) {
+                viewModel.clipAudioPlayer.playFile(tvClipPath)
+            } else {
+                viewModel.tts.speak(card.reading ?: card.word, session?.learningLanguage ?: "ja")
+            }
         }
     }
 
@@ -487,27 +501,59 @@ fun SprintScreen(
                             }
                         }
 
-                        Surface(
-                            onClick = {
-                                viewModel.tts.speak(
-                                    current.reading ?: current.word,
-                                    session?.learningLanguage ?: "ja"
-                                )
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            color = SumiElevated,
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            if (tvClipPath != null) {
+                                Surface(
+                                    onClick = { viewModel.clipAudioPlayer.playFile(tvClipPath) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = JadeSuccess.copy(alpha = 0.16f),
+                                    border = BorderStroke(1.dp, JadeSuccess.copy(alpha = 0.55f)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.GraphicEq,
+                                            contentDescription = "Play mined TV audio clip",
+                                            tint = JadeSuccess,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Text(
+                                            text = "TV Clip",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = JadeSuccess,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+                            Surface(
+                                onClick = {
+                                    viewModel.tts.speak(
+                                        current.reading ?: current.word,
+                                        session?.learningLanguage ?: "ja"
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                color = SumiElevated,
                             ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
-                                    contentDescription = "Replay pronunciation",
-                                    modifier = Modifier.size(15.dp),
-                                )
-                                Text("Audio", style = MaterialTheme.typography.labelMedium)
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.VolumeUp,
+                                        contentDescription = "Replay pronunciation",
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text("Audio", style = MaterialTheme.typography.labelMedium)
+                                }
                             }
                         }
                     }

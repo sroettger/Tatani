@@ -12,18 +12,28 @@ import app.tatani.android.data.remote.AuthSession
 import app.tatani.android.domain.SrsEngine
 import app.tatani.android.notifications.BoosterActionReceiver
 import app.tatani.android.notifications.DueBoosterWorker
+import app.tatani.android.tvsync.TvOverlayTrackMode
+import app.tatani.android.tvsync.TvSyncUiState
+import app.tatani.android.watch.RawCueWithTokens
+import app.tatani.android.watch.RawTimedCue
+import app.tatani.android.watch.ScoredCue
+import app.tatani.android.watch.WatchComprehensionEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -56,7 +66,16 @@ data class AddingAnimeState(
 class TataniViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as TataniApp
     val repository = app.repository
+    val sessionStore = app.sessionStore
+    val tvSyncEngine = app.tvSyncEngine
+    val clipAudioPlayer = app.clipAudioPlayer
     val tts = JapaneseTtsManager(application)
+
+    val tvSyncState: StateFlow<TvSyncUiState> = tvSyncEngine.state
+    private val _tvTrackLoading = MutableStateFlow(false)
+    val tvTrackLoading: StateFlow<Boolean> = _tvTrackLoading.asStateFlow()
+    private val _tvTrackNotice = MutableStateFlow<String?>(null)
+    val tvTrackNotice: StateFlow<String?> = _tvTrackNotice.asStateFlow()
 
     val session: StateFlow<AuthSession?> = app.sessionStore.session
     val boostersEnabled: StateFlow<Boolean> = app.sessionStore.boostersEnabled
@@ -514,15 +533,218 @@ class TataniViewModel(application: Application) : AndroidViewModel(application) 
         _episodeProcessErrors.update { it - episodeId }
     }
 
+    fun clearTvTrackNotice() {
+        _tvTrackNotice.value = null
+    }
+
+    fun observeScoredEpisodeCues(episodeId: String): Flow<List<ScoredCue>> {
+        if (episodeId.isBlank()) return flowOf(emptyList())
+        val rawFlow = session.flatMapLatest { sess ->
+            val lang = sess?.learningLanguage ?: "ja"
+            repository.observeEpisodeCues(episodeId, lang)
+        }
+        return combine(
+            rawFlow,
+            deckCards,
+            session,
+            sessionStore.watchMaturityDays,
+        ) { cueEntities, cards, sess, maturityDays ->
+            if (cueEntities.isEmpty()) return@combine emptyList()
+            val cardsByWord = cards.associateBy { it.word }
+            val rawWithTokens = cueEntities.map { entity ->
+                RawCueWithTokens(
+                    cueIndex = entity.cueIndex,
+                    startMs = entity.startMs,
+                    endMs = entity.endMs,
+                    text = entity.text,
+                    translationEn = entity.translationEn,
+                    tokens = repository.decodeCueTokens(entity),
+                )
+            }
+            WatchComprehensionEngine.scoreTimeline(
+                rawCues = rawWithTokens,
+                cardsByWord = cardsByWord,
+                userLevel = sess?.userLevel,
+                maturityThresholdDays = maturityDays,
+                lang = sess?.learningLanguage ?: "ja",
+            )
+        }.flowOn(Dispatchers.Default)
+    }
+
+    fun observeSecondaryTvCues(episodeId: String): Flow<List<RawTimedCue>> {
+        if (episodeId.isBlank()) return flowOf(emptyList())
+        return sessionStore.tvTranslationLang.flatMapLatest { lang ->
+            repository.observeTvOverlayTrack(episodeId, lang).map { entities ->
+                entities.map { RawTimedCue(startMs = it.startMs, endMs = it.endMs, text = it.text) }
+            }
+        }
+    }
+
+    fun ensureEpisodeTimelineLoaded(episodeId: String, onError: (String) -> Unit = {}) {
+        if (episodeId.isBlank()) return
+        viewModelScope.launch {
+            repository.ensureEpisodeCuesLoaded(episodeId)
+                .onFailure { err -> onError(err.message ?: "Couldn't load timed cues for this episode.") }
+        }
+    }
+
+    fun toggleTvLiveSync(
+        episodeId: String,
+        currentScoredCues: List<ScoredCue>,
+        currentSecondaryCues: List<RawTimedCue>,
+        onStarted: () -> Unit = {},
+    ) {
+        val st = tvSyncState.value
+        if (st.active && st.episodeId == episodeId) {
+            tvSyncEngine.stopSync()
+            return
+        }
+
+        val epMeta = libraryEpisodes.value.firstOrNull { it.episodeId == episodeId }
+        val title = epMeta?.let { "${it.animeTitle} · Ep ${it.episodeNumber}" } ?: "Episode"
+        _tvTrackNotice.value = null
+
+        viewModelScope.launch {
+            val resolvedPrimary = if (currentScoredCues.isNotEmpty()) {
+                currentScoredCues
+            } else {
+                _tvTrackLoading.value = true
+                val res = repository.ensureEpisodeCuesLoaded(episodeId)
+                _tvTrackLoading.value = false
+                res.onFailure { err ->
+                    _tvTrackNotice.value = err.message ?: "Import or process episode subtitles first to start TV Sync."
+                    return@launch
+                }
+                observeScoredEpisodeCues(episodeId).first { it.isNotEmpty() }
+            }
+
+            val transLang = sessionStore.tvTranslationLang.value
+            val cachedSecondary = if (currentSecondaryCues.isNotEmpty()) {
+                currentSecondaryCues
+            } else {
+                repository.getCachedTvOverlayTrack(episodeId, transLang)
+            }
+
+            tvSyncEngine.startOrUpdateSession(
+                episodeId = episodeId,
+                animeId = epMeta?.animeId,
+                episodeTitle = title,
+                scoredCues = resolvedPrimary,
+                secondaryCues = cachedSecondary,
+                startForegroundService = true,
+            )
+            onStarted()
+
+            val mode = TvOverlayTrackMode.fromCode(sessionStore.tvOverlayTrackMode.value)
+            if ((mode == TvOverlayTrackMode.TRANSLATION || mode == TvOverlayTrackMode.DUAL) &&
+                cachedSecondary.isEmpty()
+            ) {
+                fetchSecondaryTvTrackInBackground(episodeId, transLang)
+            }
+        }
+    }
+
+    fun selectTvOverlayTrackMode(
+        episodeId: String,
+        mode: TvOverlayTrackMode,
+        currentScoredCues: List<ScoredCue>,
+    ) {
+        _tvTrackNotice.value = null
+        tvSyncEngine.setOverlayTrackMode(mode)
+        if (mode == TvOverlayTrackMode.TRANSLATION || mode == TvOverlayTrackMode.DUAL) {
+            val transLang = sessionStore.tvTranslationLang.value
+            viewModelScope.launch {
+                val cached = repository.getCachedTvOverlayTrack(episodeId, transLang)
+                if (cached.isNotEmpty()) {
+                    tvSyncEngine.updateLoadedCues(currentScoredCues, cached)
+                } else {
+                    fetchSecondaryTvTrackInBackground(episodeId, transLang)
+                }
+            }
+        }
+    }
+
+    private fun fetchSecondaryTvTrackInBackground(episodeId: String, transLang: String) {
+        viewModelScope.launch {
+            _tvTrackLoading.value = true
+            val res = repository.loadOrFetchTvOverlayTrack(episodeId, transLang)
+            _tvTrackLoading.value = false
+            res.onSuccess { cues ->
+                _tvTrackNotice.value = "Loaded ${cues.size} ${transLang.uppercase()} cues for TV overlay."
+            }.onFailure { err ->
+                _tvTrackNotice.value =
+                    "Auto-fetch ${transLang.uppercase()} track unavailable (${err.message ?: "not found"}) — falling back to built-in translations or import a .srt/.ass track."
+            }
+        }
+    }
+
+    fun importSecondaryTvSubtitleFile(
+        episodeId: String,
+        subtitleText: String,
+    ) {
+        val transLang = sessionStore.tvTranslationLang.value
+        viewModelScope.launch {
+            _tvTrackLoading.value = true
+            _tvTrackNotice.value = null
+            val res = repository.importCustomTvOverlayTrack(episodeId, transLang, subtitleText)
+            _tvTrackLoading.value = false
+            res.onSuccess { cues ->
+                _tvTrackNotice.value = "Imported ${cues.size} ${transLang.uppercase()} cues for TV overlay."
+            }.onFailure { err ->
+                _tvTrackNotice.value = err.message ?: "Couldn't parse TV overlay subtitle file."
+            }
+        }
+    }
+
+    /**
+     * Mines [card] from a dialogue [cue] into Tatani's 4h SRS review queue, optionally slicing
+     * `[cue.startMs - 250ms .. cue.endMs + 350ms]` straight out of the rolling 60-second Samsung TV
+     * PCM ring buffer as a playable `.wav` clip attached to the flashcard!
+     */
+    fun mineWordFromLiveCue(
+        card: WordCardEntity,
+        cue: ScoredCue,
+        episodeId: String,
+        episodeMeta: LibraryEpisodeEntity?,
+        includeTvAudio: Boolean,
+        onDone: (previousSnapshot: SrsEngine.SrsSnapshot, savedAudioPath: String?) -> Unit = { _, _ -> },
+    ) {
+        viewModelScope.launch {
+            val wavFile = if (includeTvAudio) {
+                tvSyncEngine.captureCueAudioClipToFile(
+                    word = card.word,
+                    episodeId = episodeId,
+                    cueStartMs = cue.startMs,
+                    cueEndMs = cue.endMs,
+                )
+            } else {
+                null
+            }
+            val prev = repository.mineWordWithTvClipOptimistic(
+                card = card,
+                cueText = cue.text,
+                cueTranslationEn = cue.translationEn,
+                episodeId = episodeId,
+                animeTitle = episodeMeta?.animeTitle ?: card.animeTitle,
+                episodeNumber = episodeMeta?.episodeNumber ?: card.episodeNumber,
+                audioClipPath = wavFile?.absolutePath,
+            )
+            onDone(prev, wavFile?.absolutePath)
+        }
+    }
+
     fun signOut() {
         cancelProcessAll()
+        tvSyncEngine.stopSync()
         viewModelScope.launch {
             repository.signOut()
         }
     }
 
-    suspend fun deleteAccountData(): Result<Unit> =
-        repository.deleteAccountDataAndSignOut()
+    suspend fun deleteAccountData(): Result<Unit> {
+        tvSyncEngine.stopSync()
+        return repository.deleteAccountDataAndSignOut()
+    }
 
     override fun onCleared() {
         super.onCleared()

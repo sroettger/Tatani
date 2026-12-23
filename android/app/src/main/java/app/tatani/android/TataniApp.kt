@@ -8,6 +8,8 @@ import app.tatani.android.data.remote.SupabaseClient
 import app.tatani.android.notifications.BoosterActionReceiver
 import app.tatani.android.notifications.DueBoosterWorker
 import app.tatani.android.notifications.OutboxSyncWorker
+import app.tatani.android.tvsync.ClipAudioPlayer
+import app.tatani.android.tvsync.TvSyncEngine
 
 class TataniApp : Application() {
     lateinit var database: TataniDatabase
@@ -18,6 +20,9 @@ class TataniApp : Application() {
         private set
     lateinit var repository: TataniRepository
         private set
+    lateinit var tvSyncEngine: TvSyncEngine
+        private set
+    val clipAudioPlayer: ClipAudioPlayer = ClipAudioPlayer()
 
     override fun onCreate() {
         super.onCreate()
@@ -30,6 +35,10 @@ class TataniApp : Application() {
             supabase = supabaseClient,
             onOutboxFlushFailed = { OutboxSyncWorker.enqueue(this) },
         )
+        tvSyncEngine = TvSyncEngine(
+            context = this,
+            sessionStore = sessionStore,
+        )
 
         BoosterActionReceiver.ensureChannel(this)
         DueBoosterWorker.syncSchedule(
@@ -39,3 +48,4 @@ class TataniApp : Application() {
         )
     }
 }
+

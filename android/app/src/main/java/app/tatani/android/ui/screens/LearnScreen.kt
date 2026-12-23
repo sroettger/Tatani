@@ -26,6 +26,7 @@ import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FastForward
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -70,6 +71,7 @@ import app.tatani.android.ui.theme.SumiSurface
 import app.tatani.android.ui.theme.VermilionPrimary
 import app.tatani.android.ui.theme.WashiForeground
 import app.tatani.android.ui.theme.WashiMuted
+import java.io.File
 
 private enum class LearnPhase { ENCODE, DRILL, DONE }
 
@@ -161,9 +163,16 @@ fun LearnScreen(
         if (activeCard == null) null
         else {
             val all = viewModel.repository.decodeContexts(activeCard)
-            all.firstOrNull { it.episodeId == targetEpId }
+            all.firstOrNull { it.episodeId == targetEpId && !it.audioClipPath.isNullOrBlank() }
+                ?: all.firstOrNull { it.episodeId == targetEpId }
                 ?: SrsEngine.pickContextualSentence(all, 0)
         }
+    }
+    val tvClipPath = remember(activeContext?.audioClipPath) {
+        activeContext?.audioClipPath?.takeIf { it.isNotBlank() && File(it).exists() }
+    }
+    LaunchedEffect(activeCard?.word, phase) {
+        viewModel.clipAudioPlayer.stop()
     }
 
     fun startDrillPhase() {
@@ -522,27 +531,59 @@ fun LearnScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = WashiMuted,
                             )
-                            Surface(
-                                onClick = {
-                                    viewModel.tts.speak(
-                                        encodeCard.reading ?: encodeCard.word,
-                                        session?.learningLanguage ?: "ja"
-                                    )
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                color = SumiElevated,
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                if (tvClipPath != null) {
+                                    Surface(
+                                        onClick = { viewModel.clipAudioPlayer.playFile(tvClipPath) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = JadeSuccess.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, JadeSuccess.copy(alpha = 0.55f)),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.GraphicEq,
+                                                contentDescription = "Play mined TV audio clip",
+                                                tint = JadeSuccess,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                            Text(
+                                                text = "TV Clip",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = JadeSuccess,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
+                                Surface(
+                                    onClick = {
+                                        viewModel.tts.speak(
+                                            encodeCard.reading ?: encodeCard.word,
+                                            session?.learningLanguage ?: "ja"
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = SumiElevated,
                                 ) {
-                                    Icon(
-                                        Icons.AutoMirrored.Outlined.VolumeUp,
-                                        contentDescription = "Audio",
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                    Text("Audio", style = MaterialTheme.typography.labelMedium)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Outlined.VolumeUp,
+                                            contentDescription = "Audio",
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Text("Audio", style = MaterialTheme.typography.labelMedium)
+                                    }
                                 }
                             }
                         }
@@ -741,27 +782,59 @@ fun LearnScreen(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = WashiMuted,
                             )
-                            Surface(
-                                onClick = {
-                                    viewModel.tts.speak(
-                                        drillCard.reading ?: drillCard.word,
-                                        session?.learningLanguage ?: "ja"
-                                    )
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                color = SumiElevated,
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                if (tvClipPath != null) {
+                                    Surface(
+                                        onClick = { viewModel.clipAudioPlayer.playFile(tvClipPath) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = JadeSuccess.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, JadeSuccess.copy(alpha = 0.55f)),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Outlined.GraphicEq,
+                                                contentDescription = "Play mined TV audio clip",
+                                                tint = JadeSuccess,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                            Text(
+                                                text = "TV Clip",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = JadeSuccess,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
+                                Surface(
+                                    onClick = {
+                                        viewModel.tts.speak(
+                                            drillCard.reading ?: drillCard.word,
+                                            session?.learningLanguage ?: "ja"
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = SumiElevated,
                                 ) {
-                                    Icon(
-                                        Icons.AutoMirrored.Outlined.VolumeUp,
-                                        contentDescription = "Audio",
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                    Text("Audio", style = MaterialTheme.typography.labelMedium)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.AutoMirrored.Outlined.VolumeUp,
+                                            contentDescription = "Audio",
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                        Text("Audio", style = MaterialTheme.typography.labelMedium)
+                                    }
                                 }
                             }
                         }

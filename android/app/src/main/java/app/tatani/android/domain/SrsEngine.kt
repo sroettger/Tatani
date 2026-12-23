@@ -41,6 +41,7 @@ object SrsEngine {
         val animeTitle: String = "",
         val episodeNumber: Int = 0,
         val episodeId: String = "",
+        val audioClipPath: String? = null,
     )
 
     data class SrsSnapshot(
@@ -360,7 +361,9 @@ object SrsEngine {
     ): EpisodeContext? {
         val valid = contexts.filter { it.jp.isNotBlank() }
         if (valid.isEmpty()) return null
-        return valid[seed.mod(valid.size)]
+        val withAudio = valid.filter { !it.audioClipPath.isNullOrBlank() }
+        val pool = if (withAudio.isNotEmpty()) withAudio else valid
+        return pool[seed.mod(pool.size)]
     }
 
     fun splitSentenceWithHighlight(sentence: String, targetWord: String): List<SentenceSegment> {

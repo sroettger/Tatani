@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Tv
 import androidx.core.content.ContextCompat
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -78,6 +79,7 @@ import app.tatani.android.data.local.LibraryEpisodeEntity
 import app.tatani.android.data.remote.AnimeSearchResultDto
 import app.tatani.android.domain.SrsEngine
 import app.tatani.android.ui.TataniViewModel
+import app.tatani.android.ui.components.TvSyncSettingsDialog
 import app.tatani.android.ui.theme.AmberAccent
 import app.tatani.android.ui.theme.CrimsonAgain
 import app.tatani.android.ui.theme.JadeSuccess
@@ -578,6 +580,9 @@ internal fun AccountSettingsModal(
     var pendingTestAfterPermission by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
+    var tvSettingsOpen by remember { mutableStateOf(false) }
+    val tvIp by viewModel.sessionStore.tvSyncIp.collectAsState()
+    val tvSyncState by viewModel.tvSyncState.collectAsState()
 
     fun fireTestNotification() {
         viewModel.sendTestBoosterNotification()
@@ -856,6 +861,38 @@ internal fun AccountSettingsModal(
 
                 HorizontalDivider(color = SumiBorder)
 
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Samsung TV Live Sync",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = "Syncs live HDMI audio (:8892) to your subtitle track and renders subtitles on your TV's X11 overlay (:8895).",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = WashiMuted,
+                    )
+                    OutlinedButton(
+                        onClick = { tvSettingsOpen = true },
+                        border = BorderStroke(1.dp, VermilionPrimary.copy(alpha = 0.65f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Tv,
+                            contentDescription = null,
+                            tint = if (tvSyncState.active) JadeSuccess else VermilionPrimary,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "TV Live Sync Settings ($tvIp)",
+                            color = WashiForeground,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = SumiBorder)
+
                 OutlinedButton(
                     onClick = {
                         CustomTabsIntent.Builder().build()
@@ -917,6 +954,14 @@ internal fun AccountSettingsModal(
             TextButton(onClick = onDismiss, enabled = !deleting) { Text("Close") }
         },
     )
+
+    if (tvSettingsOpen) {
+        TvSyncSettingsDialog(
+            sessionStore = viewModel.sessionStore,
+            isSyncCurrentlyActive = tvSyncState.active,
+            onDismiss = { tvSettingsOpen = false },
+        )
+    }
 }
 
 @Composable

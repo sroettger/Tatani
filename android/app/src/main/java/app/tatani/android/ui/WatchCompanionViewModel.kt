@@ -13,6 +13,7 @@ import app.tatani.android.data.remote.WatchExplainLineDto
 import app.tatani.android.data.remote.WatchExplainRequestDto
 import app.tatani.android.data.remote.WatchExplainUnknownWordDto
 import app.tatani.android.domain.SrsEngine
+import app.tatani.android.tvsync.TvSyncPhase
 import app.tatani.android.watch.CueWordToken
 import app.tatani.android.watch.LookaheadAlert
 import app.tatani.android.watch.RawCueWithTokens
@@ -217,6 +218,32 @@ class WatchCompanionViewModel(application: Application) : AndroidViewModel(appli
                         nowElapsedMs = nowElapsed,
                         forceManualMode = forceManual,
                     )
+                }
+            }
+        }
+
+        // Bridge Samsung TV Live Sync audio clock when active for this episode without Cast
+        viewModelScope.launch {
+            combine(app.tvSyncEngine.state, _episodeId, castState, _forceManualClock) { tv, epId, cast, forceManual ->
+                val useTvClock = tv.active &&
+                    epId.isNotBlank() &&
+                    tv.episodeId == epId &&
+                    (tv.phase == TvSyncPhase.LOCKED || tv.phase == TvSyncPhase.PAUSED) &&
+                    !forceManual &&
+                    (!cast.isConnected || cast.drmTimeHidden || cast.mediaSessionId == null)
+                if (useTvClock) tv else null
+            }.collect { tv ->
+                if (tv != null) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    _clockSnapshot.update { prev ->
+                        prev.copy(
+                            mode = ClockSourceMode.LOCAL_MANUAL,
+                            isPlaying = tv.phase == TvSyncPhase.LOCKED,
+                            anchorRawVideoMs = tv.playbackTimeMs,
+                            anchorElapsedMs = nowElapsed,
+                            subtitleOffsetMs = tv.userOffsetMs,
+                        )
+                    }
                 }
             }
         }

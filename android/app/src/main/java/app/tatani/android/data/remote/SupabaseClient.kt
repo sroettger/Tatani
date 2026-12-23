@@ -1169,6 +1169,35 @@ class SupabaseClient(
             ?: first["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
     }.getOrNull()
 
+    suspend fun fetchRawSubtitlesForLanguage(
+        episodeId: String,
+        language: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                put("episode_id", episodeId)
+                put("language", language.trim().lowercase())
+            }.toString()
+            executeAuthenticated { token ->
+                Request.Builder()
+                    .url("$baseUrl/functions/v1/fetch-subtitles")
+                    .header("apikey", anonKey)
+                    .header("Authorization", "Bearer $token")
+                    .post(payload.toRequestBody(jsonMedia))
+                    .build()
+            }.use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val parsed = runCatching {
+                    json.decodeFromString<FetchSubtitlesResponseDto>(raw)
+                }.getOrNull()
+                if (!resp.isSuccessful || parsed?.found != true || parsed.content.isNullOrBlank()) {
+                    error(parsed?.error ?: "No ${language.uppercase()} subtitles found automatically — import a .srt/.ass file.")
+                }
+                parsed.content
+            }
+        }
+    }
+
     companion object {
         const val PAGE_SIZE = 1000
     }

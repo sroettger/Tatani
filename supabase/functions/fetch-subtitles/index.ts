@@ -6,7 +6,7 @@ import {
   jsonResponse,
   requireAuthUser,
 } from "../_shared/auth.ts";
-import { getUserLanguages, langInfo } from "../_shared/languages.ts";
+import { getUserLanguages } from "../_shared/languages.ts";
 import { providersFor } from "./providers.ts";
 
 Deno.serve(async (req) => {
@@ -26,7 +26,12 @@ Deno.serve(async (req) => {
 
     const supabase = createAdminClient();
     const { learning: profileLearning } = await getUserLanguages(supabase, userId);
-    const learning = typeof language === "string" && language ? langInfo(language) : profileLearning;
+    const explicitIsoLang =
+      typeof language === "string" && /^[a-z]{2}$/i.test(language.trim())
+        ? language.trim().toLowerCase()
+        : null;
+    const subtitleLang = explicitIsoLang ?? profileLearning.subtitleLang;
+    const responseLangCode = explicitIsoLang ?? profileLearning.code;
 
     const { data: ep, error } = await supabase
       .from("episodes")
@@ -46,7 +51,7 @@ Deno.serve(async (req) => {
     const seasonObj = (ep as { seasons?: NestedSeason | null }).seasons;
     const animeRow = seasonObj?.anime;
     const ctx = {
-      lang: learning.subtitleLang,
+      lang: subtitleLang,
       titleRomaji: animeRow?.title_romaji ?? "",
       titleEn: animeRow?.title_en ?? "",
       titleJp: animeRow?.title_jp ?? "",
@@ -57,17 +62,17 @@ Deno.serve(async (req) => {
     };
 
     const attempts: { provider: string; result: string }[] = [];
-    for (const provider of providersFor(learning.subtitleLang)) {
+    for (const provider of providersFor(subtitleLang)) {
       try {
         const hit = await provider.run(ctx);
         if (hit) {
-          console.log(`subtitles found via ${provider.name} for episode ${episode_id}`);
+          console.log(`subtitles found via ${provider.name} for episode ${episode_id} [${subtitleLang}]`);
           return jsonResponse({
             found: true,
             filename: hit.filename,
             content: hit.content,
             provider: hit.provider,
-            language: learning.code,
+            language: responseLangCode,
             attempts,
           });
         }
@@ -79,7 +84,7 @@ Deno.serve(async (req) => {
       }
     }
 
-    return jsonResponse({ found: false, reason: "no_match", language: learning.code, attempts });
+    return jsonResponse({ found: false, reason: "no_match", language: responseLangCode, attempts });
   } catch (e) {
     console.error(e);
     return jsonResponse({ error: e instanceof Error ? e.message : "unknown" }, 500);
